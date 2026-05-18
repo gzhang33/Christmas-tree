@@ -4,8 +4,6 @@ English | [中文](README-zh.md)
 
 A festive, high-performance 3D interactive experience built with **React**, **Three.js**, and **React Three Fiber**. This project features a customizable Christmas tree that transforms into a galaxy of memories.
 
-![Project Hero Banner](public/readmeimg/hero.png)
-
 ## ✨ Core Features
 
 ### 🌟 1. Interactive 3D Particles & Explosion
