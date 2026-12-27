@@ -71,6 +71,7 @@ varying vec3 vColor;
 varying float vDepth;
 varying float vIsPhotoParticle;
 varying float vFlash;
+varying float vRandom;
 
 /**
  * Quadratic Bezier interpolation
@@ -233,10 +234,11 @@ void main() {
 
   // Base size calculation: aScale ranges 0.3-0.9, uBaseSize is the material size (0.45-0.55)
   float basePointSize = uBaseSize * aScale * 300.0 * sizeProgress;
-  gl_PointSize = basePointSize * depthScale / -mvPosition.z;
-
-  // Clamp minimum size to avoid invisible particles
-  gl_PointSize = max(gl_PointSize, 1.0);
+  // 能量守恒抗闪烁：亚像素点抬到最小像素尺寸并按面积比降透明度，消除自转时单像素亮度跳动
+  float rawPx = basePointSize * depthScale / -mvPosition.z;
+  float minPx = 2.4;
+  float areaScale = min(1.0, (rawPx * rawPx) / (minPx * minPx));
+  gl_PointSize = max(rawPx, minPx);
 
   // === ALPHA CALCULATION ===
   // Photo particles: fade out during explosion (replaced by photos)
@@ -264,11 +266,13 @@ void main() {
   
   // Dynamic Flash Effect
   vFlash = uExplosionFlash * (1.0 - aRandom * 0.4) * (1.0 - localProgress);
+  vRandom = aRandom;
   
   // === EARLY DISCARD ===
   // Optimization: If particle is fully transparent, move out of clip space
   // This skips the fragment shader entirely
-  if (vAlpha <= 0.01) {
+  vAlpha *= areaScale;
+  if (vAlpha <= 0.004) {
       // 将粒子移到远平面之外，确保被裁剪掉
       gl_Position = vec4(0.0, 0.0, 2.0, 1.0);
   }

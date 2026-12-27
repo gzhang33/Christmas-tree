@@ -90,6 +90,12 @@ export const CameraController: React.FC = () => {
             return;
         }
 
+        if (useStore.getState().isExploded) {
+            // 爆炸照片墙特写：卡片自身飞到镜头前，镜头保持稳定不穿模
+            useStore.getState().setResetLock(false);
+            return;
+        }
+
         hadActive.current = true;
         closeTime.current = null;
 

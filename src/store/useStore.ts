@@ -26,6 +26,16 @@ export const useStore = create<AppState>()(
         {
             name: 'christmas-tree-storage',
             storage: createJSONStorage(() => localStorage),
+            version: 2,
+            migrate: (persisted: unknown, version: number) => {
+                const p = (persisted || {}) as Record<string, unknown>;
+                if (version < 2) {
+                    p.photoCount = typeof window !== 'undefined' && window.innerWidth < 768 ? 92 : 280;
+                    p.treeColor = '#1F8A5B';
+                    p.magicDustColor = '#F5C451';
+                }
+                return p;
+            },
             // Persist only specific fields
             partialize: (state) => ({
                 treeColor: state.treeColor,

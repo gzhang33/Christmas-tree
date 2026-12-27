@@ -1,6 +1,6 @@
 import React, { useEffect, useCallback } from 'react';
 import { useStore, LandingPhase } from '../../store/useStore';
-import { NameInputModal } from './NameInputModal';
+import { FancyNameModal } from '../../fancy/FancyNameModal';
 interface LandingFlowControllerProps {
     onPhaseChange?: (phase: LandingPhase) => void;
     onAudioResume?: () => void;
@@ -47,7 +47,7 @@ export const LandingFlowController: React.FC<LandingFlowControllerProps> = ({
     return (
         <>
             {/* Name Input Modal - shown in 'input' phase */}
-            <NameInputModal
+            <FancyNameModal
                 isVisible={landingPhase === 'input'}
                 onSubmit={handleNameSubmit}
             />

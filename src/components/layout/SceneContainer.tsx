@@ -1,5 +1,6 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { Canvas, useThree, useFrame } from '@react-three/fiber';
+import { Canvas, useFrame, useThree } from '@react-three/fiber';
+
 import * as THREE from 'three';
 import { Environment, Lightformer, Stars } from '@react-three/drei';
 import { Experience } from '../canvas/Experience';
@@ -18,33 +19,56 @@ import { getResponsiveValue } from '../../utils/responsiveUtils';
 import { ErrorBoundary } from '../utils/ErrorBoundary';
 import { GiftBoxes } from '../canvas/GiftBoxes';
 import { LANDING_CONFIG } from '../../config/landing';
+import { FancySceneAtmosphere } from '../../fancy/FancySky';
 
 interface SceneContainerProps {
     uiState: UIState;
     config: AppConfig;
-    estimatedParticleCount: number;
     onPerformanceUpdate: (data: Partial<PerformanceData>) => void;
 }
 
 const PerformanceMonitorWrapper: React.FC<{
-    particleCount: number;
     onUpdate: (data: Partial<PerformanceData>) => void;
-}> = ({ particleCount, onUpdate }) => {
-    const { TrackerComponent, updateData } = usePerformanceMonitor();
+}> = React.memo(({ onUpdate }) => {
+    const { gl, camera } = useThree();
     const onUpdateRef = useRef(onUpdate);
+    onUpdateRef.current = onUpdate;
+    const frameCount = useRef(0);
+    const lastTime = useRef(performance.now());
+    const fpsHistory = useRef<number[]>([]);
 
-    useEffect(() => { onUpdateRef.current = onUpdate; }, [onUpdate]);
-    useEffect(() => { onUpdateRef.current({ particleCount }); }, [particleCount]);
+    useFrame(() => {
+        frameCount.current++;
+        const now = performance.now();
+        const delta = now - lastTime.current;
+        if (delta >= 500) {
+            const fps = Math.round((frameCount.current * 1000) / delta);
+            fpsHistory.current.push(fps);
+            if (fpsHistory.current.length > 10) fpsHistory.current.shift();
+            let sum = 0;
+            for (let i = 0; i < fpsHistory.current.length; i++) sum += fpsHistory.current[i];
+            const avgFps = Math.round(sum / fpsHistory.current.length);
+            const info = gl.info;
+            onUpdateRef.current({
+                fps: avgFps,
+                frameTime: Math.round((delta / frameCount.current) * 100) / 100,
+                particleCount: useStore.getState().particleCount,
+                cameraPosition: {
+                    x: Number(camera.position.x.toFixed(2)),
+                    y: Number(camera.position.y.toFixed(2)),
+                    z: Number(camera.position.z.toFixed(2)),
+                },
+                resolution: `${gl.domElement.width}x${gl.domElement.height}`,
+                textureCount: info.memory?.textures ?? 0,
+                shaderCount: info.programs?.length ?? 0,
+            });
+            frameCount.current = 0;
+            lastTime.current = now;
+        }
+    });
 
-    return (
-        <TrackerComponent
-            onUpdate={(data) => {
-                updateData(data);
-                onUpdateRef.current({ ...data, particleCount });
-            }}
-        />
-    );
-};
+    return null;
+});
 
 /**
  * DynamicDPRController
@@ -52,20 +76,8 @@ const PerformanceMonitorWrapper: React.FC<{
  * - 稳态桌面 min(devicePixelRatio, 1.5) 保证画面锐利（基线卡在 0.9 导致 1296×810 模糊），移动 1.0
  * - 形变过渡期间最多降到 1.0（不低于 1.0），且只在目标值变化时 setDpr
  */
-const DynamicDPRController: React.FC = () => {
-    const { setDpr } = useThree();
-    const landingPhase = useStore((s) => s.landingPhase);
-    const isMobile = typeof window !== 'undefined' && window.innerWidth < 768;
-
-    const steadyDPR = isMobile ? 1 : Math.min(window.devicePixelRatio || 1, 1.5);
-    const targetDPR = landingPhase === 'morphing' ? Math.min(steadyDPR, 1) : steadyDPR;
-
-    useEffect(() => {
-        setDpr(targetDPR);
-    }, [targetDPR, setDpr]);
-
-    return null;
-};
+// 固定 DPR：不在成树/爆炸切换时 setDpr，消除全屏清晰度跳变与 EffectComposer 缓冲重分配
+const DynamicDPRController: React.FC = () => null;
 
 const FrameloopController: React.FC = () => {
     const isAppInBackgroundStore = useStore((s) => s.isAppInBackground);
@@ -88,25 +100,11 @@ const FrameloopController: React.FC = () => {
  * - 星空 Stars 与三盏冷暖柔光 + 树心暖金点光
  */
 const SceneEnvironment: React.FC = () => {
-    const keyLightRef = useRef<THREE.DirectionalLight>(null);
-
-    useFrame((_, delta) => {
-        const st = useStore.getState();
-        const hovered = st.hoveredPhotoInstanceId !== null || !!st.playingVideoInHover;
-        const factor = hovered ? 0.62 : 1.0;
-        if (keyLightRef.current) {
-            keyLightRef.current.intensity = THREE.MathUtils.lerp(
-                keyLightRef.current.intensity,
-                SCENE_CONFIG.lighting.mainSpot.intensity * factor,
-                1 - Math.exp(-4 * delta)
-            );
-        }
-    });
-
+    // 主光强恒定，不再随鼠标在密集照片缝隙间进出而全屏变暗/变亮（横扫闪烁根因）
     return (
         <>
             <ambientLight intensity={0.8} color="#DCE8FF" />
-            <directionalLight ref={keyLightRef} position={[8, 18, 12]} intensity={1.4} color="#FFE8C2" />
+            <directionalLight position={[8, 18, 12]} intensity={1.4} color="#FFE8C2" />
             <directionalLight position={[-10, 10, 8]} intensity={0.85} color="#BFD9FF" />
             <pointLight position={[0, 1.2, 3.2]} intensity={14} distance={24} decay={2} color="#FFBE55" />
 
@@ -130,10 +128,16 @@ const SceneEnvironment: React.FC = () => {
     );
 };
 
-export const SceneContainer: React.FC<SceneContainerProps> = React.memo(({
+const SceneProbe: React.FC = () => {
+    const { scene, gl, camera } = useThree();
+    useEffect(() => { (window as unknown as Record<string, unknown>).__scene = scene; (window as unknown as Record<string, unknown>).__r3f = { gl, camera, scene }; }, [scene, gl, camera]);
+    return null;
+};
+
+const SceneContainerMemo = React.memo<SceneContainerProps>(({
+
     uiState,
     config,
-    estimatedParticleCount,
     onPerformanceUpdate,
 }) => {
     const landingPhase = useStore((s) => s.landingPhase);
@@ -185,8 +189,7 @@ export const SceneContainer: React.FC<SceneContainerProps> = React.memo(({
                         if (st.isExploded && !st.isResetLocked && now - lastMissClickRef.current < 450) {
                             lastMissClickRef.current = 0;
                             st.resetExplosion();
-                            document.body.style.cursor = 'auto';
-                        } else {
+                                        } else {
                             lastMissClickRef.current = now;
                         }
                         st.setActivePhoto(null);
@@ -196,8 +199,8 @@ export const SceneContainer: React.FC<SceneContainerProps> = React.memo(({
                         void e;
                     }}
                 >
-                    <color attach="background" args={['#060B16']} />
-                    <fog attach="fog" args={['#060B16', 48, 150]} />
+                    <FancySceneAtmosphere />
+                    <SceneProbe />
 
                     <DynamicDPRController />
                     <SceneEnvironment />
@@ -229,7 +232,9 @@ export const SceneContainer: React.FC<SceneContainerProps> = React.memo(({
                     {showTreeWorld && (
                         <React.Suspense fallback={null}>
                             <Experience
-                                uiState={uiState}
+                                rotationSpeed={config.rotationSpeed}
+                                photos={uiState.photos}
+                                onToggleExplosion={uiState.toggleExplosion}
                                 visible={landingPhase === 'morphing' || landingPhase === 'tree'}
                             />
                             <ShaderWarmup />
@@ -238,10 +243,7 @@ export const SceneContainer: React.FC<SceneContainerProps> = React.memo(({
 
                     <ScatterText3D />
 
-                    <PerformanceMonitorWrapper
-                        particleCount={estimatedParticleCount}
-                        onUpdate={onPerformanceUpdate}
-                    />
+                    <PerformanceMonitorWrapper onUpdate={onPerformanceUpdate} />
                     <FrameloopController />
                     <CinematicEffects />
                 </Canvas>
@@ -249,3 +251,14 @@ export const SceneContainer: React.FC<SceneContainerProps> = React.memo(({
         </div>
     );
 });
+
+export const SceneContainer: React.FC<SceneContainerProps> = React.memo(
+    (props) => <SceneContainerMemo {...props} />,
+    (prev, next) => (
+        prev.config === next.config
+        && prev.onPerformanceUpdate === next.onPerformanceUpdate
+        && prev.uiState.photos === next.uiState.photos
+        && prev.uiState.config.rotationSpeed === next.uiState.config.rotationSpeed
+        && prev.uiState.toggleExplosion === next.uiState.toggleExplosion
+    )
+);

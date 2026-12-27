@@ -49,7 +49,7 @@ export const ScatterText3D: React.FC = () => {
         for (let i = 0; i < count; i++) {
             // 均匀错开角度，避开正上方顶部按钮与正下方提示胶囊
             const angle = (i / count) * Math.PI * 2 + (isNarrow ? 0.45 : 0.22) + (rand() - 0.5) * 0.14;
-            const rx = halfW * (isNarrow ? 0.46 : 0.84);
+            const rx = halfW * (isNarrow ? 0.36 : 0.52);
             const ry = halfH * 0.64;
             const x = Math.cos(angle) * rx;
             const y = Math.sin(angle) * ry - 0.4;
@@ -100,7 +100,7 @@ export const ScatterText3D: React.FC = () => {
 
             const local = THREE.MathUtils.clamp((pGlobal - i * 0.03) / 0.85, 0, 1);
             const eased = 1 - Math.pow(1 - local, 3);
-            m.opacity = eased * 0.9;
+            m.opacity = eased * 0.55;
 
             const x = it.x * (0.85 + 0.15 * eased);
             const y = it.y * (0.85 + 0.15 * eased) + Math.sin(time * 0.45 + i * 1.7) * 0.22;

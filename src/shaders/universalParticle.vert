@@ -154,14 +154,15 @@ vec3 calculateSpiralPosition(float t, float time, float randomSeed) {
     float yPos = topY - currentT * uTreeHeight;
     
     float theta = currentT * 3.14159 * 2.0 * uSpiralTurns;
-    float radius = getTreeRadius(currentT) + uRadiusOffset;
+    // V2 London Noel：紧贴树冠外围的 3D 弥散星尘微云，不再形成外扩的大圆环
+    float radius = getTreeRadius(currentT) + 0.55 + fract(randomSeed * 7.31) * 2.4;
     
     // Add wobble for organic motion
     float wobbleAngle = time * 0.5 + randomSeed * 6.28;
     float wobbleR = sin(wobbleAngle) * 0.1;
     float wobbleY = sin(wobbleAngle * 1.5) * 0.08;
     
-    theta += randomSeed * 0.5;
+    theta += (randomSeed - 0.5) * 3.6;
     radius += wobbleR;
     yPos += wobbleY;
     
@@ -333,14 +334,14 @@ void main() {
         // This enables dynamic color switching via uniform without CPU buffer updates
         float colorVariance = aRandom * 0.4 - 0.2; // Range: -0.2 to +0.2
         vec3 dustColorWithVariance = uDustColor + vec3(colorVariance * 0.3, colorVariance * 0.1, colorVariance * 0.2);
-        color = dustColorWithVariance * (1.18 + flicker * 0.42);
-        size = aSize;
+        color = dustColorWithVariance * (0.34 + flicker * 0.32);
+        size = aSize * 0.56;
         
         // Fade edges based on spiral position
         float currentT = fract(aSpiralT - uAscentSpeed * uTime * 0.1);
         float fadeIn = min((1.0 - currentT) * 8.0, 1.0);
         float fadeOutBase = (currentT < 0.1) ? currentT * 10.0 : 1.0;
-        alpha = fadeIn * fadeOutBase;
+        alpha = fadeIn * fadeOutBase * 0.55;
     }
     
     // === TRANSFORM ===

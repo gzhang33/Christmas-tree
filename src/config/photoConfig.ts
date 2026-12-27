@@ -3,10 +3,7 @@
  * 照片海分布与卡片尺寸配置
  */
 export const PHOTO_WALL_CONFIG = {
-    count: {
-        normal: 100,
-        compact: 32,
-    },
+    count: { normal: 280, compact: 92 },
     distribution: {
         radiusMin: 8,
         radiusMax: 14.5,

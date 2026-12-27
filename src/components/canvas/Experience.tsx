@@ -2,9 +2,10 @@ import React, { useRef, useEffect } from 'react';
 import { OrbitControls as DreiOrbitControls } from '@react-three/drei';
 import { useFrame, useThree } from '@react-three/fiber';
 import { TreeParticles } from './TreeParticles';
+import { LondonTreeDressing } from '../../fancy/LondonTreeDressing';
 import { CameraController } from './CameraController';
 import { useStore } from '../../store/useStore';
-import { UIState } from '../../types';
+import { PhotoData } from '../../types';
 import { GlobalVideoController } from './GlobalVideoController';
 import { CAMERA_CONFIG, SCENE_CONFIG } from '../../config';
 import { getResponsiveValue } from '../../utils/responsiveUtils';
@@ -12,89 +13,102 @@ import * as THREE from 'three';
 import type { OrbitControls as OrbitControlsImpl } from 'three-stdlib';
 
 interface ExperienceProps {
-    uiState: UIState;
+    rotationSpeed: number;
+    photos: PhotoData[];
+    onToggleExplosion: () => void;
     visible?: boolean;
 }
 
-export const Experience = React.memo(({ uiState, visible = true }: ExperienceProps) => {
-    const { config, isExploded, toggleExplosion, photos } = uiState;
-    const hoveredPhotoInstanceId = useStore((s) => s.hoveredPhotoInstanceId);
-    const activePhoto = useStore((s) => s.activePhoto);
-    const playingVideoInHover = useStore((s) => s.playingVideoInHover);
-    const isResetLocked = useStore((s) => s.isResetLocked);
-    const landingPhase = useStore((s) => s.landingPhase);
-
+/**
+ * Experience - 场景编排（零 Zustand React 订阅版）
+ * 爆炸、悬停、聚焦、复位锁、着陆阶段统一在 useFrame(-2) 通过 getState() 读取并直接写 Three/Drei 对象，
+ * 爆炸/收拢/照片悬停/点击特写/视频播放全程 0 次 Experience React 重渲染、0 次 Canvas 子树 diff。
+ */
+export const Experience = React.memo(({ rotationSpeed, photos, onToggleExplosion, visible = true }: ExperienceProps) => {
     const { camera } = useThree();
     const controlsRef = useRef<OrbitControlsImpl>(null);
     const resetAnimRef = useRef<{
         startTime: number;
         startPos: THREE.Vector3;
-        targetPos: THREE.Vector3;
+        startTarget: THREE.Vector3;
     } | null>(null);
-    const defaultLook = new THREE.Vector3(...CAMERA_CONFIG.default.lookAt);
+    const defaultLookRef = useRef(new THREE.Vector3(...CAMERA_CONFIG.default.lookAt));
+    const prevExplodedRef = useRef<boolean>(useStore.getState().isExploded);
 
     // 初始化相机朝向（与 OrbitControls target 一致，旋转不跑偏）
     useEffect(() => {
         camera.position.set(...(getResponsiveValue(CAMERA_CONFIG.default.position) as [number, number, number]));
-        camera.lookAt(defaultLook);
+        camera.lookAt(defaultLookRef.current);
         if (controlsRef.current) {
-            controlsRef.current.target.copy(defaultLook);
+            controlsRef.current.target.copy(defaultLookRef.current);
             controlsRef.current.update();
         }
-    }, [camera]); // eslint-disable-line react-hooks/exhaustive-deps
-
-    // 还原圣诞树时平滑把相机拉回默认机位（performance.now 计时，带兜底解锁）
-    const prevExplodedRef = useRef(isExploded);
-    useEffect(() => {
-        if (prevExplodedRef.current && !isExploded) {
-            resetAnimRef.current = {
-                startTime: performance.now(),
-                startPos: camera.position.clone(),
-                targetPos: new THREE.Vector3(...(getResponsiveValue(CAMERA_CONFIG.default.position) as [number, number, number])),
-            };
-        }
-        prevExplodedRef.current = isExploded;
-    }, [isExploded, camera]);
+    }, [camera, defaultLookRef]);
 
     // 组件卸载时释放复位锁，杜绝锁死相机
     useEffect(() => () => {
         useStore.getState().setResetLock(false);
-        document.body.style.cursor = 'auto';
     }, []);
 
     useFrame(() => {
-        const anim = resetAnimRef.current;
-        if (!anim) return;
-        const duration = CAMERA_CONFIG.transition.resetAnimationDuration || 1100;
-        const p = Math.min((performance.now() - anim.startTime) / duration, 1);
-        const e = 1 - Math.pow(1 - p, 3);
+        const controls = controlsRef.current;
+        const st = useStore.getState();
+        const isExploded = st.isExploded;
 
-        camera.position.lerpVectors(anim.startPos, anim.targetPos, e);
-        camera.lookAt(defaultLook);
-
-        if (p >= 1) {
-            resetAnimRef.current = null;
-            if (controlsRef.current) {
-                controlsRef.current.target.copy(defaultLook);
-                controlsRef.current.update();
-            }
-            useStore.getState().setResetLock(false);
+        // 爆炸 true -> false：启动 1100ms 相机平滑归位（performance.now 计时）
+        if (prevExplodedRef.current && !isExploded) {
+            resetAnimRef.current = {
+                startTime: performance.now(),
+                startPos: camera.position.clone(),
+                startTarget: controls ? controls.target.clone() : defaultLookRef.current.clone(),
+            };
+            st.setResetLock(true);
         }
-    });
+        prevExplodedRef.current = isExploded;
 
-    const controlsEnabled =
-        visible &&
-        landingPhase === 'tree' &&
-        !activePhoto &&
-        !playingVideoInHover &&
-        !isResetLocked;
+        if (controls) {
+            controls.autoRotate = false;
+            controls.autoRotateSpeed = SCENE_CONFIG.orbitControls.autoRotateSpeed;
+        }
+
+        const anim = resetAnimRef.current;
+        if (anim) {
+            if (controls) controls.enabled = false;
+            const duration = CAMERA_CONFIG.transition.resetAnimationDuration || 1100;
+            const p = Math.min((performance.now() - anim.startTime) / duration, 1);
+            const e = 1 - Math.pow(1 - p, 3);
+            const defPosArr = getResponsiveValue(CAMERA_CONFIG.default.position) as readonly [number, number, number];
+            camera.position.set(
+                anim.startPos.x + (defPosArr[0] - anim.startPos.x) * e,
+                anim.startPos.y + (defPosArr[1] - anim.startPos.y) * e,
+                anim.startPos.z + (defPosArr[2] - anim.startPos.z) * e
+            );
+            camera.lookAt(defaultLookRef.current);
+            if (controls) {
+                controls.target.lerpVectors(anim.startTarget, defaultLookRef.current, e);
+                controls.update();
+            }
+            if (p >= 1) {
+                resetAnimRef.current = null;
+                useStore.getState().setResetLock(false);
+            }
+            return;
+        }
+
+        if (controls) {
+            controls.enabled =
+                visible &&
+                st.landingPhase === 'tree' &&
+                !st.isResetLocked;
+        }
+    }, -2);
 
     return (
         <>
             <DreiOrbitControls
                 ref={controlsRef}
                 makeDefault
-                enabled={controlsEnabled}
+                enabled={false}
                 enableDamping
                 dampingFactor={0.06}
                 enableRotate={true}
@@ -104,17 +118,18 @@ export const Experience = React.memo(({ uiState, visible = true }: ExperiencePro
                 minPolarAngle={SCENE_CONFIG.orbitControls.minPolarAngle}
                 maxPolarAngle={SCENE_CONFIG.orbitControls.maxPolarAngle}
                 enableZoom={SCENE_CONFIG.orbitControls.enableZoom}
-                autoRotate={isExploded && hoveredPhotoInstanceId === null && !activePhoto && !playingVideoInHover && landingPhase === 'tree'}
+                autoRotate={false}
                 autoRotateSpeed={SCENE_CONFIG.orbitControls.autoRotateSpeed}
             />
 
             <TreeParticles
-                isExploded={isExploded}
-                config={config}
-                onParticlesClick={toggleExplosion}
+                rotationSpeed={rotationSpeed}
+                onParticlesClick={onToggleExplosion}
                 photos={photos}
                 visible={visible}
             />
+
+            <LondonTreeDressing />
 
             <CameraController />
             <GlobalVideoController />

@@ -1,0 +1,47 @@
+@keyframes fancyBreathe {
+  0%, 100% { opacity: 0.55; }
+  50% { opacity: 1; }
+}
+
+@keyframes fancyBeamSwayA {
+  0%, 100% { transform: rotate(-18deg); opacity: 0.45; }
+  50% { transform: rotate(-9deg); opacity: 0.85; }
+}
+
+@keyframes fancyBeamSwayB {
+  0%, 100% { transform: rotate(18deg); opacity: 0.45; }
+  50% { transform: rotate(9deg); opacity: 0.85; }
+}
+
+@keyframes fancyFall {
+  0% { transform: translate3d(0, -12vh, 0) rotate(0deg) scale(0.6); opacity: 0; }
+  12% { opacity: 1; }
+  85% { opacity: 0.85; }
+  100% { transform: translate3d(var(--drift, 30px), 104vh, 0) rotate(320deg) scale(1); opacity: 0; }
+}
+
+@keyframes eqBar {
+  0%, 100% { transform: scaleY(0.35); }
+  50% { transform: scaleY(1); }
+}
+
+.fancy-eq-bar {
+  transform-origin: bottom center;
+  animation: eqBar 0.9s ease-in-out infinite;
+}
+
+.fancy-scroll::-webkit-scrollbar {
+  width: 4px;
+}
+.fancy-scroll::-webkit-scrollbar-thumb {
+  background: rgba(255, 255, 255, 0.16);
+  border-radius: 999px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .fancy-eq-bar,
+  .fancy-breathe,
+  .fancy-beam {
+    animation: none !important;
+  }
+}

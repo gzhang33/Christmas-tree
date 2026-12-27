@@ -159,6 +159,6 @@ export const POST_PROCESSING_CONFIG = {
         modulationOffset: 0,
     },
     composer: {
-        multisampling: 0,
+        multisampling: 4,
     },
 } as const;
