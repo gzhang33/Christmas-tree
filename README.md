@@ -47,22 +47,22 @@ Engineered for a buttery-smooth 60 FPS experience on both Desktop and Mobile.
 
 ### **Greeting & Morphing Intro**
 Experience a "Vaporize" text effect where your name dissolves into magic dust to form the tree.
-> ![Screenshot: Entrance Animation](public/readmeimg/tree_idle.png)
+> ![Screenshot: Entrance Animation](docs/images/readmeimg/tree_idle.png)
 > *Example: Entering "Antigravity" triggers a cinematic morphing sequence.*
 
 ### **Explosion & Photo Wall**
 Click the tree to scatter the particles and display your uploaded memories in a 3D sphere.
-> ![Screenshot: Tree Explosion](public/readmeimg/photo_sea.png)
+> ![Screenshot: Tree Explosion](docs/images/readmeimg/photo_sea.png)
 > *Interaction: Click once to explode. Hover over photos to preview or play videos.*
 
 ### **Customization Dashboard**
 Tweak every detail of your festive scene with the side control panel.
-> ![Screenshot: UI Controls](public/readmeimg/control_pannel.png)
+> ![Screenshot: UI Controls](docs/images/readmeimg/control_pannel.png)
 > *Example: Changing the tree to 'Royal Blue' with 'Golden' magic dust.*
 
 ### **Performance Monitoring**
 Real-time monitoring for developers and power users (Toggle with`F4`).
-> ![Screenshot: Performance Monitor](public/readmeimg/performance.png)
+> ![Screenshot: Performance Monitor](docs/images/readmeimg/performance.png)
 
 ---
 

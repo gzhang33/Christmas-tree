@@ -1,17 +1,13 @@
 /**
- * UniversalParticleSystem Component
- * 
- * Unified particle renderer implementing the "Universal Renderer Architecture".
- * Orchestrates seamless transitions from text intro to magic dust spiral.
- * 
- * Features:
- * - Single WebGL Points instance for all particles
- * - Phase-based animation driven by Zustand store
- * - Smooth interpolation between text and dust states
- * - No particle destruction/recreation during transitions
+ * UniversalParticleSystem - 单一时间轴驱动的「文字 → 光环螺旋」粒子系统
+ *
+ * 消除旧版“残字穿过树体”根因：
+ * - 统一由本组件在 useFrame 内推进 forming → visible → reforming → dust 时间轴
+ * - visible 持续 displayDuration 后立即进入 reforming，并在同一帧将 landingPhase 切为 'morphing'
+ * - reformDuration (1.8s) 内文字粒子从文字平面飞入半径位于树体之外的暖金螺旋（radiusOffset 3.6）
+ * - 从 input 阶段常挂载并预编译/预上传，切换阶段只改 uniform，不重建对象、不用 setTimeout
  */
-
-import React, { useRef, useMemo, useEffect, useCallback } from 'react';
+import React, { useRef, useMemo, useEffect } from 'react';
 import { useFrame, useThree } from '@react-three/fiber';
 import * as THREE from 'three';
 import { useTexture } from '@react-three/drei';
@@ -28,65 +24,39 @@ interface UniversalParticleSystemProps {
     username?: string;
 }
 
-// Phase number mapping (must match shader defines)
-const PHASE_NUMBERS: Record<string, number> = {
-    forming: 0,
-    visible: 1,
-    dispersing: 2,
-    drifting: 3,
-    reforming: 4,
-    dust: 5,
-    hidden: -1, // Special case: not rendered
-};
+type Stage = 'hidden' | 'forming' | 'visible' | 'reforming' | 'dust';
 
-// PERFORMANCE: Wrap component in React.memo to prevent unnecessary re-renders
-// during phase transitions
 export const UniversalParticleSystemComponent = React.memo(({
     title = 'Merry Christmas',
     username = 'Friend',
 }: UniversalParticleSystemProps) => {
+    const pointsRef = useRef<THREE.Points>(null);
     const materialRef = useRef<THREE.ShaderMaterial>(null);
     const geometryRef = useRef<THREE.BufferGeometry>(null);
-    const sparkleTexture = useTexture('/textures/star_07.png');
+    const sparkleTexture = useTexture('/textures/sparkle.png');
+    const { clock } = useThree();
 
-    const { viewport, clock } = useThree();
+    const landingPhase = useStore((s) => s.landingPhase);
+    const magicDustColor = useStore((s) => s.magicDustColor);
+    const landingPhaseRef = useRef(landingPhase);
+    landingPhaseRef.current = landingPhase;
 
-    // Store state
-    const landingPhase = useStore((state) => state.landingPhase);
-    const textParticlePhase = useStore((state) => state.textParticlePhase);
-    const setTextParticlePhase = useStore((state) => state.setTextParticlePhase);
-    const setTextParticleProgress = useStore((state) => state.setTextParticleProgress);
-    const treeMorphState = useStore((state) => state.treeMorphState);
-    const magicDustColor = useStore((state) => state.magicDustColor);
-
-    // Animation refs
-    const phaseStartTimeRef = useRef(0);
-    const morphStartTimeRef = useRef(0);
-    const currentPhaseRef = useRef<number>(0);
-    const prevLandingPhaseRef = useRef(landingPhase); // Track phase changes
-
-    // Responsive config using standardized detection
     const config = LANDING_CONFIG.textParticle;
     const baseSize = getResponsiveValue(config.baseSize);
 
-    // Generate unified particle attributes
     const attributes = useUniversalParticleSystem({
         title,
         username,
         dustColors: PARTICLE_CONFIG.magicDust.colors,
     });
 
-    // Shader uniforms - unified for all phases
-    // Note: magicDustColor is NOT in dependencies to prevent uniforms recreation on color change
-    // Color updates are handled via useEffect for smooth transitions
     const uniforms = useMemo(() => ({
         uTime: { value: 0 },
         uPhase: { value: 0 },
         uProgress: { value: 0 },
         uBaseSize: { value: baseSize },
         uMap: { value: sparkleTexture },
-
-        // Text color (gold)
+        uGlobalAlpha: { value: 0 },
         uTextColor: {
             value: new THREE.Color(
                 config.colors.title.r / 255,
@@ -94,11 +64,7 @@ export const UniversalParticleSystemComponent = React.memo(({
                 config.colors.title.b / 255
             )
         },
-
-        // Dust color (initial value, updated dynamically via useEffect)
-        uDustColor: { value: new THREE.Color(PARTICLE_CONFIG.magicDust.colors[1] || '#b150e4') },
-
-        // Tree/Spiral parameters
+        uDustColor: { value: new THREE.Color(PARTICLE_CONFIG.magicDust.colors[1] || '#F5C451') },
         uTreeHeight: { value: PARTICLE_CONFIG.treeHeight },
         uTreeBottomY: { value: PARTICLE_CONFIG.treeBottomY },
         uSpiralTurns: { value: PARTICLE_CONFIG.magicDust.spiralTurns },
@@ -106,212 +72,149 @@ export const UniversalParticleSystemComponent = React.memo(({
         uMaxRadius: { value: TREE_SHAPE_CONFIG.maxRadius },
         uRadiusScale: { value: TREE_SHAPE_CONFIG.radiusScale },
         uMinRadius: { value: TREE_SHAPE_CONFIG.minRadius },
-
-        // Disperse animation parameters
         uDisperseUpForce: { value: config.disperse.upwardForce },
         uDisperseDriftAmp: { value: config.disperse.driftAmplitude },
         uDisperseNoiseScale: { value: config.disperse.noiseScale },
         uDisperseFadeStart: { value: config.disperse.fadeStart },
         uDisperseFadeEnd: { value: config.disperse.fadeEnd },
-
-        // Dust loop parameters
         uAscentSpeed: { value: PARTICLE_CONFIG.magicDust.ascentSpeed },
         uDustFlickerFreq: { value: PARTICLE_CONFIG.magicDust.flickerFreq },
         // eslint-disable-next-line react-hooks/exhaustive-deps
-    }), [sparkleTexture, baseSize, config]);
+    }), [sparkleTexture, baseSize]);
 
-    // PERF FIX: Color changes are now GPU-only via uDustColor uniform.
-    // Removed expensive CPU buffer updates that iterated over all particles.
-    // The shader uses aRandom attribute for per-particle color variance.
     useEffect(() => {
         if (materialRef.current) {
-            materialRef.current.uniforms.uDustColor.value = new THREE.Color(magicDustColor);
+            materialRef.current.uniforms.uDustColor.value.set(magicDustColor);
         }
     }, [magicDustColor]);
 
-    // Phase transition handler
-    // PERF: Ref updates are synchronous (for shader uniforms), but React state updates
-    // are deferred to avoid blocking the current render frame
-    const transitionToPhase = useCallback((newPhase: number, time: number) => {
-        currentPhaseRef.current = newPhase;
-        phaseStartTimeRef.current = time;
+    const stageRef = useRef<Stage>('hidden');
+    const stageStartRef = useRef<number>(0);
+    const initRef = useRef<boolean>(false);
 
-        const phaseNames: Record<number, typeof textParticlePhase> = {
-            0: 'forming',
-            1: 'visible',
-            2: 'dispersing',
-            3: 'drifting',
-            4: 'reforming',
-            5: 'dust',
-        };
-
-        if (phaseNames[newPhase]) {
-            // PERF: Defer state update to next tick to avoid blocking current frame
-            setTimeout(() => setTextParticlePhase(phaseNames[newPhase]), 0);
-        }
-    }, [setTextParticlePhase]);
-
-    // Sync with landing phase changes
+    // 根据 landingPhase 同步舞台（唯一外部入口为 LandingFlowController 设置 'entrance'）
     useEffect(() => {
         const now = clock.elapsedTime;
-
-        if (landingPhase === 'entrance') {
-            transitionToPhase(0, now);
-        } else if (landingPhase === 'text') {
-            // Transition to visible if not already past it
-            if (currentPhaseRef.current < 1) {
-                transitionToPhase(1, now);
-            }
+        const store = useStore.getState();
+        if (landingPhase === 'input') {
+            stageRef.current = 'hidden';
+        } else if (landingPhase === 'entrance') {
+            stageRef.current = 'forming';
+            stageStartRef.current = now;
+            store.setTextParticlePhase('forming');
         } else if (landingPhase === 'morphing') {
-            // Capture the start time of the tree morphing phase
-            morphStartTimeRef.current = now;
+            if (stageRef.current !== 'reforming' && stageRef.current !== 'dust') {
+                stageRef.current = 'reforming';
+                stageStartRef.current = now;
+                store.setTextParticlePhase('reforming');
+            }
         } else if (landingPhase === 'tree') {
-            // Capture the time the tree actually finished forming to start magic dust count-down
-            morphStartTimeRef.current = now;
+            // 若外部直接进入 tree，确保光环进入持续 dust 状态
+            if (stageRef.current !== 'dust' && stageRef.current !== 'reforming') {
+                stageRef.current = 'dust';
+                store.setTextParticlePhase('dust');
+            }
         }
-    }, [landingPhase, transitionToPhase, clock]);
+    }, [landingPhase, clock]);
 
+    useFrame((state, delta) => {
+        const mat = materialRef.current;
+        const pts = pointsRef.current;
+        if (!mat || !pts) return;
 
-    // Frame skip counter for morphing-in optimization
-    const morphingInFrameSkipRef = useRef(0);
-
-    // Animation loop
-    useFrame((state) => {
-        // Sync background check: Stop all calculations if hidden
-        // This is critical for iOS where process might be throttled or suspended.
-        if (typeof window !== 'undefined' && window.__IS_BACKGROUND__) {
-            return;
-        }
-
-        // PERFORMANCE: Optimized updates during morphing phase
-        morphingInFrameSkipRef.current = 0; // Keeping ref for stability but disabling skipping
-
-        prevLandingPhaseRef.current = landingPhase;
-
+        const dt = Math.min(delta, 0.05);
         const time = state.clock.elapsedTime;
-        const currentPhase = currentPhaseRef.current;
-        const phaseStartTime = phaseStartTimeRef.current;
-        const elapsed = time - phaseStartTime;
+        const lp = landingPhaseRef.current;
 
-        // Calculate progress based on phase durations
+        // 首次帧初始化时间基准
+        if (!initRef.current) {
+            initRef.current = true;
+            stageStartRef.current = time;
+            if (lp === 'entrance') stageRef.current = 'forming';
+        }
+
+        const store = useStore.getState();
         const anim = config.animation;
-        let duration = 0;
+        const formDuration = getResponsiveValue(anim.formDuration);
+        const displayDuration = anim.displayDuration;
+        const reformDuration = anim.reformDuration;
+
+        let phaseNum = 0;
         let progress = 0;
 
-        switch (currentPhase) {
-            case 0: // forming
-                duration = getResponsiveValue(anim.formDuration);
-                progress = Math.min(elapsed / duration, 1.0);
-                if (progress >= 1.0 && landingPhase !== 'morphing') {
-                    transitionToPhase(1, time);
+        switch (stageRef.current) {
+            case 'hidden': {
+                mat.uniforms.uGlobalAlpha.value = 0;
+                pts.visible = false;
+                return;
+            }
+            case 'forming': {
+                phaseNum = 0;
+                progress = Math.min((time - stageStartRef.current) / formDuration, 1);
+                if (progress >= 1) {
+                    stageRef.current = 'visible';
+                    stageStartRef.current = time;
+                    store.setTextParticlePhase('visible');
+                    if (lp === 'entrance') store.setLandingPhase('text');
+                    phaseNum = 1;
+                    progress = 1;
                 }
                 break;
-
-            case 1: // visible
-                progress = 1.0;
-                // PERFORMANCE: Wait for the tree to be fully formed ('tree' phase) before starting magic dust.
-                // This eliminates the CPU/GPU peak collision and ensures a clear sequential animation flow.
-                if (landingPhase === 'tree') {
-                    const treeFinishTime = morphStartTimeRef.current;
-                    const delay = PARTICLE_CONFIG.magicDust.reformDelay || 0;
-                    if (time >= treeFinishTime + delay) {
-                        transitionToPhase(4, time);
-                    }
+            }
+            case 'visible': {
+                phaseNum = 1;
+                progress = 1;
+                if (time - stageStartRef.current >= displayDuration) {
+                    stageRef.current = 'reforming';
+                    stageStartRef.current = time;
+                    store.setTextParticlePhase('reforming');
+                    store.setLandingPhase('morphing');
+                    phaseNum = 4;
+                    progress = 0;
                 }
                 break;
-
-
-            // case 2 (dispersing) and case 3 (drifting) are skipped
-
-            case 4: // reforming
-                duration = anim.reformDuration;
-                const rawProgress = Math.min(elapsed / duration, 1.0);
-                // PERFORMANCE: Use ease-in-out cubic for reform to avoid sudden "jerk" at start
-                progress = rawProgress < 0.5
-                    ? 4 * rawProgress * rawProgress * rawProgress
-                    : 1 - Math.pow(-2 * rawProgress + 2, 3) / 2;
-                if (progress >= 1.0) {
-                    transitionToPhase(5, time);
+            }
+            case 'reforming': {
+                phaseNum = 4;
+                progress = Math.min((time - stageStartRef.current) / reformDuration, 1);
+                if (progress >= 1) {
+                    stageRef.current = 'dust';
+                    store.setTextParticlePhase('dust');
+                    phaseNum = 5;
+                    progress = 1;
                 }
                 break;
-
-            case 5: // dust loop - continuous animation
-                progress = 1.0; // Not used in dust phase
+            }
+            case 'dust': {
+                phaseNum = 5;
+                progress = 1;
                 break;
+            }
         }
 
-        // Update uniforms (GPU-only, no React state involved)
-        if (materialRef.current) {
-            materialRef.current.uniforms.uTime.value = time;
-            materialRef.current.uniforms.uPhase.value = currentPhase;
-            materialRef.current.uniforms.uProgress.value = progress;
-        }
+        // 爆炸时收起光环避免干扰照片海，还原时平滑恢复
+        const targetAlpha = store.isExploded ? 0 : 1;
+        const curAlpha = mat.uniforms.uGlobalAlpha.value as number;
+        const nextAlpha = curAlpha + (targetAlpha - curAlpha) * (1 - Math.exp(-4 * dt));
+
+        pts.visible = nextAlpha > 0.004;
+        mat.uniforms.uGlobalAlpha.value = nextAlpha;
+        mat.uniforms.uTime.value = time;
+        mat.uniforms.uPhase.value = phaseNum;
+        mat.uniforms.uProgress.value = progress;
     });
 
-    // Don't render if phase is hidden or still in input phase (preloading only)
-    if (textParticlePhase === 'hidden' || landingPhase === 'input') {
-        return null;
-    }
-
     return (
-        <points raycast={() => null}>
+        <points ref={pointsRef} visible={false} frustumCulled={false} raycast={() => null}>
             <bufferGeometry ref={geometryRef}>
-                {/* Position (dummy for Three.js, actual position calculated in shader) */}
-                <bufferAttribute
-                    attach="attributes-position"
-                    count={attributes.count}
-                    array={attributes.positions}
-                    itemSize={3}
-                />
-                {/* Text form position (used as base in shader) */}
-                <bufferAttribute
-                    attach="attributes-aPositionText"
-                    count={attributes.count}
-                    array={attributes.positions}
-                    itemSize={3}
-                />
-                {/* Spiral T parameter */}
-                <bufferAttribute
-                    attach="attributes-aSpiralT"
-                    count={attributes.count}
-                    array={attributes.spiralT}
-                    itemSize={1}
-                />
-                {/* Random seed per particle */}
-                <bufferAttribute
-                    attach="attributes-aRandom"
-                    count={attributes.count}
-                    array={attributes.randoms}
-                    itemSize={1}
-                />
-                {/* Per-particle color (for dust phase) */}
-                <bufferAttribute
-                    attach="attributes-aColor"
-                    count={attributes.count}
-                    array={attributes.colors}
-                    itemSize={3}
-                />
-                {/* Per-particle size (for dust phase) */}
-                <bufferAttribute
-                    attach="attributes-aSize"
-                    count={attributes.count}
-                    array={attributes.sizes}
-                    itemSize={1}
-                />
-                {/* Flicker phase offset */}
-                <bufferAttribute
-                    attach="attributes-aFlickerPhase"
-                    count={attributes.count}
-                    array={attributes.flickerPhases}
-                    itemSize={1}
-                />
-                {/* Particle type (1.0 = text, 0.0 = dust only) */}
-                <bufferAttribute
-                    attach="attributes-aIsText"
-                    count={attributes.count}
-                    array={attributes.types}
-                    itemSize={1}
-                />
+                <bufferAttribute attach="attributes-position" count={attributes.count} array={attributes.positions} itemSize={3} />
+                <bufferAttribute attach="attributes-aPositionText" count={attributes.count} array={attributes.positions} itemSize={3} />
+                <bufferAttribute attach="attributes-aSpiralT" count={attributes.count} array={attributes.spiralT} itemSize={1} />
+                <bufferAttribute attach="attributes-aRandom" count={attributes.count} array={attributes.randoms} itemSize={1} />
+                <bufferAttribute attach="attributes-aColor" count={attributes.count} array={attributes.colors} itemSize={3} />
+                <bufferAttribute attach="attributes-aSize" count={attributes.count} array={attributes.sizes} itemSize={1} />
+                <bufferAttribute attach="attributes-aFlickerPhase" count={attributes.count} array={attributes.flickerPhases} itemSize={1} />
+                <bufferAttribute attach="attributes-aIsText" count={attributes.count} array={attributes.types} itemSize={1} />
             </bufferGeometry>
             <shaderMaterial
                 ref={materialRef}

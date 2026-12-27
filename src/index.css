@@ -2,10 +2,10 @@
 @tailwind components;
 @tailwind utilities;
 
-/* Christmas Fonts */
+/* Self-hosted Christmas & Display Fonts (zero external requests) */
 @font-face {
     font-family: 'Merry Christmas Star';
-    src: url('/fonts/MerryChristmasStar-dJnR.ttf') format('truetype');
+    src: url('/fonts/MerryChristmasStar-dJnR.woff2') format('woff2');
     font-weight: normal;
     font-style: normal;
     font-display: swap;
@@ -13,15 +13,39 @@
 
 @font-face {
     font-family: 'Merry Christmas Flake';
-    src: url('/fonts/MerryChristmasFlake-mJY9.ttf') format('truetype');
+    src: url('/fonts/MerryChristmasFlake-mJY9.woff2') format('woff2');
     font-weight: normal;
     font-style: normal;
     font-display: swap;
 }
 
 @font-face {
+    font-family: 'Great Vibes';
+    src: url('/fonts/GreatVibes-Regular.woff2') format('woff2');
+    font-weight: 400;
+    font-style: normal;
+    font-display: swap;
+}
+
+@font-face {
+    font-family: 'Mountains of Christmas';
+    src: url('/fonts/MountainsOfChristmas-Regular.woff2') format('woff2');
+    font-weight: 400;
+    font-style: normal;
+    font-display: swap;
+}
+
+@font-face {
+    font-family: 'Mountains of Christmas';
+    src: url('/fonts/MountainsOfChristmas-Bold.woff2') format('woff2');
+    font-weight: 700;
+    font-style: normal;
+    font-display: swap;
+}
+
+@font-face {
     font-family: 'Saira Stencil One';
-    src: url('/fonts/SairaStencilOne-Regular.ttf') format('truetype');
+    src: url('/fonts/SairaStencilOne-Regular.woff2') format('woff2');
     font-weight: normal;
     font-style: normal;
     font-display: swap;
@@ -29,68 +53,98 @@
 
 @font-face {
     font-family: 'WDXL Lubrifont SC';
-    src: url('/fonts/WDXLLubrifontSC-Regular.ttf') format('truetype');
+    src: url('/fonts/WDXLLubrifontSC-Regular.woff2') format('woff2');
     font-weight: normal;
     font-style: normal;
     font-display: swap;
 }
 
-/* Global Styles */
-body {
-    margin: 0;
-    padding: 0;
-    font-family: 'Inter', system-ui, -apple-system, sans-serif;
-    -webkit-font-smoothing: antialiased;
-    -moz-osx-font-smoothing: grayscale;
+:root {
+    --theme-accent: #1f8f5f;
+    --theme-gold: #f5c451;
+    color-scheme: dark;
 }
 
 html,
 body {
-    cursor: url('/cursor/christmas.cur'), auto;
+    margin: 0;
+    padding: 0;
+    overflow: hidden;
+    background-color: #060b16;
+    color: #ffffff;
+    font-family: 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', system-ui, -apple-system, sans-serif;
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
 }
 
-/* Interactive elements use festive cursor with pointer fallback */
-a,
-button,
-[role="button"],
-input,
-select,
-textarea,
 canvas {
-    cursor: url('/cursor/christmas.cur'), pointer;
+    touch-action: none;
 }
 
-/* Tailwind component for opt-in festive cursor usage */
-@layer components {
-    .festive-cursor {
-        cursor: url('/cursor/christmas.cur'), pointer;
-    }
-}
-
-* {
-    box-sizing: border-box;
-}
-
-/* Custom Scrollbar Styles */
-.custom-scrollbar {
-    scrollbar-width: thin;
-    scrollbar-color: rgba(255, 255, 255, 0.2) transparent;
-}
-
+/* Custom Scrollbar */
 .custom-scrollbar::-webkit-scrollbar {
-    width: 6px;
+    width: 5px;
+    height: 5px;
 }
 
 .custom-scrollbar::-webkit-scrollbar-track {
-    background: transparent;
+    background: rgba(255, 255, 255, 0.04);
+    border-radius: 999px;
 }
 
 .custom-scrollbar::-webkit-scrollbar-thumb {
-    background: rgba(255, 255, 255, 0.2);
-    border-radius: 3px;
-    transition: background 0.2s ease;
+    background: rgba(245, 196, 81, 0.28);
+    border-radius: 999px;
 }
 
 .custom-scrollbar::-webkit-scrollbar-thumb:hover {
-    background: rgba(255, 255, 255, 0.3);
+    background: rgba(245, 196, 81, 0.55);
+}
+
+.royal-slider {
+    -webkit-appearance: none;
+    appearance: none;
+    height: 4px;
+    border-radius: 999px;
+    background: linear-gradient(90deg, rgba(255, 215, 225, 0.4), rgba(247, 120, 190, 0.7));
+    box-shadow: 0 0 12px rgba(255, 163, 205, 0.45);
+}
+
+.royal-slider:focus-visible {
+    outline: none;
+    box-shadow: 0 0 0 3px rgba(255, 255, 255, 0.25), 0 0 20px rgba(247, 120, 190, 0.6);
+}
+
+.royal-slider::-webkit-slider-runnable-track {
+    height: 4px;
+    border-radius: 999px;
+    background: transparent;
+}
+
+.royal-slider::-webkit-slider-thumb {
+    -webkit-appearance: none;
+    width: 18px;
+    height: 18px;
+    border-radius: 30% 70% 40% 60%;
+    background: radial-gradient(circle, #ffffff 0%, #ffe1f1 55%, #ff9fda 100%);
+    border: 2px solid rgba(255, 255, 255, 0.75);
+    box-shadow: 0 0 20px rgba(255, 168, 210, 0.75);
+    margin-top: -7px;
+    cursor: pointer;
+}
+
+.royal-slider::-moz-range-track {
+    height: 4px;
+    border-radius: 999px;
+    background: transparent;
+}
+
+.royal-slider::-moz-range-thumb {
+    width: 18px;
+    height: 18px;
+    border-radius: 30% 70% 40% 60%;
+    background: radial-gradient(circle, #ffffff 0%, #ffe1f1 55%, #ff9fda 100%);
+    border: 2px solid rgba(255, 255, 255, 0.75);
+    box-shadow: 0 0 20px rgba(255, 168, 210, 0.75);
+    cursor: pointer;
 }

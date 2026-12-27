@@ -22,6 +22,7 @@ export const BackgroundMusicPlayer: React.FC<BackgroundMusicPlayerProps> = ({
 }) => {
     const audioRef = useRef<HTMLAudioElement | null>(null);
     const selectedAudioId = useStore((state) => state.selectedAudioId);
+    const landingPhase = useStore((state) => state.landingPhase);
     const [hasUserInteracted, setHasUserInteracted] = useState(false);
     const [autoplayBlocked, setAutoplayBlocked] = useState(false);
     const fadeTimerRef = useRef<number | null>(null);
@@ -154,6 +155,8 @@ export const BackgroundMusicPlayer: React.FC<BackgroundMusicPlayerProps> = ({
     // 处理音乐切换
     useEffect(() => {
         if (!audioRef.current) return;
+        // 模态输入阶段不拉取 MP3，用户提交名字进入入场后再加载与播放
+        if (landingPhase === 'input') return;
 
         const audio = audioRef.current;
         const selectedOption = AUDIO_CONFIG.options.find(option => option.id === selectedAudioId);
@@ -204,7 +207,7 @@ export const BackgroundMusicPlayer: React.FC<BackgroundMusicPlayerProps> = ({
             };
             audio.addEventListener('canplaythrough', handleCanPlay);
         }
-    }, [selectedAudioId, isMuted, hasUserInteracted, autoplayBlocked, attemptPlay, normalizeUrl, ensureVolume]);
+    }, [selectedAudioId, isMuted, hasUserInteracted, autoplayBlocked, attemptPlay, normalizeUrl, ensureVolume, landingPhase]);
     // 静音控制（统一机制）
     // 使用 pause()/play() 而非 muted 属性来控制静音，节省资源
     useEffect(() => {
@@ -309,7 +312,7 @@ export const BackgroundMusicPlayer: React.FC<BackgroundMusicPlayerProps> = ({
             ref={audioRef}
             loop
             crossOrigin="anonymous"
-            preload="auto"
+            preload="none"
             style={{ display: 'none' }}
         />
     );

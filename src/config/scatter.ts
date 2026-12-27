@@ -2,80 +2,72 @@ import { ASSET_CONFIG } from './assets';
 
 /**
  * Scatter Text Configuration
- * 散落文字效果配置 (2D & 3D)
+ * 圣诞祝福漂浮字（本地化 WOFF 字体，纯中文短语，不触发 emoji/CDN 字体解析）
  */
+export const SCATTER_BLESSINGS = [
+    '圣诞快乐',
+    '平安喜乐',
+    '万事顺意',
+    '岁岁平安',
+    '心想事成',
+    '福气满满',
+    '好运常伴',
+    '冬日温暖',
+    '星光璀璨',
+    '灯火可亲',
+    '瑞雪兆丰年',
+    '金辉闪耀',
+    '与爱同行',
+    '新岁无忧',
+    '欢喜顺遂',
+] as const;
 
 export const SCATTER_CONFIG = {
-    // 2D DOM version (MerryChristmasScatter.tsx)
     twoDimensional: {
-        instanceCount: 18,
-        // Random position range (percentage of viewport)
-        positionRange: {
-            xMin: 10,
-            xMax: 90,
-            yMin: 15,
-            yMax: 85,
-        },
-        // Animation timing
-        animation: {
-            staggerDelay: 0.1,      // Delay between each text appearing
-            fadeInDuration: 0.6,     // Duration of fade in
-            floatDuration: 4.0,      // Duration of floating animation
-        },
-        // Drift distance (pixels)
-        drift: {
-            xRange: [-80, 80],
-            yRange: [-60, 60],
-        },
-        // Font settings
+        instanceCount: 14,
+        positionRange: { xMin: 10, xMax: 90, yMin: 15, yMax: 85 },
+        animation: { staggerDelay: 0.1, fadeInDuration: 0.6, floatDuration: 4.0 },
+        drift: { xRange: [-60, 60], yRange: [-45, 45] },
         font: {
-            family: "'WDXL Lubrifont SC', 'Saira Stencil One', 'Great Vibes', 'PingFang SC', 'Microsoft YaHei', system-ui, sans-serif",
-            sizeRange: [16, 28],
+            family: "'WDXL Lubrifont SC', 'PingFang SC', 'Microsoft YaHei', system-ui, sans-serif",
+            sizeRange: [16, 24],
         },
-        // Colors (gold/warm tones)
         colors: [
-            'rgba(255, 215, 0, 0.9)',   // Gold
-            'rgba(255, 223, 128, 0.85)', // Light gold
-            'rgba(255, 200, 100, 0.8)',  // Warm gold
-            'rgba(255, 245, 200, 0.75)', // Cream gold
+            'rgba(245, 196, 81, 0.85)',
+            'rgba(255, 231, 163, 0.82)',
+            'rgba(255, 243, 214, 0.78)',
         ],
     },
 
-    // 3D Mesh version (ScatterText3D.tsx)
     threeDimensional: {
-        instanceCount: 15,
-        // 3D position range (world units)
+        instanceCount: 14,
         positionRange: {
-            xMin: -25,
-            xMax: 25,
-            yMin: 2,
-            yMax: 18,
-            zMin: -15,
-            zMax: 15,
+            xMin: -20,
+            xMax: 20,
+            yMin: 5,
+            yMax: 17,
+            zMin: -12,
+            zMax: 6,
         },
-        // Animation timing (seconds)
         animation: {
-            staggerDelay: 0.08,
-            fadeInDuration: 0.8,
-            driftSpeed: 0.3,
+            staggerDelay: 0.05,
+            fadeInDuration: 0.9,
+            driftSpeed: 0.22,
         },
-        // Font settings
         font: {
-            size: 1.2,
-            sizeVariance: 0.4,
+            size: 0.92,
+            sizeVariance: 0.2,
             url: ASSET_CONFIG.fonts.chinese,
         },
-        // Colors (hex for Three.js)
         colors: [
-            '#FFD700', // Gold
-            '#FFDF80', // Light gold
-            '#FFC864', // Warm gold
-            '#FFF5C8', // Cream gold
+            '#F5C451',
+            '#FFE39A',
+            '#FFF3D6',
+            '#F6B93B',
         ],
-        // Mobile optimization: stagger ScatterText3D entrance to avoid GPU peak collision
         mobile: {
-            entranceDelay: 150,       // ms delay after explosion starts before text appears
-            enableFontPrewarm: true,  // Pre-mount text with opacity:0 in tree phase
+            entranceDelay: 120,
+            enableFontPrewarm: false,
         },
-    }
+    },
 } as const;

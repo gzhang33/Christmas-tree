@@ -1,111 +1,71 @@
 /**
  * Landing Page Configuration
- * 落地页粒子标题系统的集中配置文件
+ * 落地页粒子文字与动画配置
  */
-
-// ============================================================================
-// 1. 落地页交互流程配置 (Landing Page Flow)
-// ============================================================================
-
 export const LANDING_CONFIG = {
-    // ------------------------------------------------------------------------
-    // 1. 颜色配置 (Color Palettes)
-    // ------------------------------------------------------------------------
     colors: {
-        title: [
-            '#C41E3A', // 圣诞红
-            '#228B22', // 森林绿
-            '#FFD700', // 金色
-            '#FFFFFF', // 白色
-            '#DC143C', // 深红
-            '#006400', // 深绿
-        ],
-        username: [
-            '#FFD700', // 金色
-            '#FFA500', // 橙色
-            '#FFFAF0', // 花白色
-            '#F5DEB3', // 小麦色
-        ],
+        title: ['#F5C451', '#FFE7A3', '#22A06B', '#C92A35'],
+        username: ['#F5C451', '#FFE7A3', '#FFF3D6'],
     },
 
-    // ------------------------------------------------------------------------
-    // 2. 基础布局与响应式 (Base Layout & Responsive)
-    // ------------------------------------------------------------------------
     title: {
-        // 响应式断点 (Breakpoints)
         breakpoints: {
-            mobile: 768,     // 宽度 < 768px = 移动端
+            mobile: 768,
         },
     },
 
-    // ------------------------------------------------------------------------
-    // 3. 3D 文字粒子系统 (Text Particle System)
-    // 用于将 Title 渲染为 3D WebGL 粒子，实现飘散→重构动画
-    // ------------------------------------------------------------------------
     textParticle: {
-        // 自适应标题文本 (Responsive Title Text)
         text: {
-            normal: 'Merry Christmas',     // 桌面端
-            compact: ['Merry', 'Christmas'], // 移动端
-            lineSpacing: 1.1,
+            normal: 'Merry Christmas',
+            compact: 'Merry Christmas',
+            lineSpacing: 1.08,
         },
-        // 字体配置
         typography: {
-            titleFont: "'Merry Christmas Flake', 'Mountains of Christmas', cursive",
-            usernameFont: "'Courier New', monospace",
-            samplingFontSize: 80,          // 采样基准字号 (px)
-            usernameScale: 0.4,
+            titleFont: "'Mountains of Christmas', 'Saira Stencil One', sans-serif",
+            usernameFont: "'Great Vibes', cursive",
+            samplingFontSize: 110,
+            usernameScale: 0.42,
         },
-        // 粒子采样密度 (值越小粒子越密集)
         density: {
-            normal: 3,    // 桌面端
-            compact: 4,   // 移动端
+            normal: 2,
+            compact: 3,
         },
-        // 粒子基础尺寸
         baseSize: {
-            normal: 2.5,
-            compact: 4.0,
+            normal: 0.42,
+            compact: 0.62,
         },
-        // 动画时长 (秒)
         animation: {
             formDuration: {
-                normal: 1.8,    // 桌面端
-                compact: 1.2,   // 移动端
+                normal: 1.35,
+                compact: 1.15,
             },
-            displayDuration: 2.0,   // 文字静态展示时长
-            disperseDuration: 3,    // 粒子飘散时长
-            reformDuration: 7.0,    // 重构时长
+            displayDuration: 2.5,
+            disperseDuration: 1.5,
+            reformDuration: 1.6,
         },
-        // 飘散动画参数 (Disperse)
         disperse: {
-            upwardForce: 3.0,       // 向上飘升力度
-            driftAmplitude: 2.5,    // 随机漂移幅度
-            noiseScale: 0.5,        // 噪波缩放
-            fadeStart: 0.3,         // 开始淡出
-            fadeEnd: 0.85,          // 完全淡出
+            upwardForce: 4.0,
+            driftAmplitude: 2.2,
+            noiseScale: 0.45,
+            fadeStart: 0.3,
+            fadeEnd: 0.85,
         },
-        // 粒子颜色 (RGB)
         colors: {
-            title: {
-                r: 212, g: 175, b: 55, // Gold #D4AF37
-            },
-            username: {
-                r: 244, g: 227, b: 178, // Light Gold #F4E3B2
-            },
+            title: { r: 245, g: 196, b: 81 },
+            username: { r: 255, g: 243, b: 214 },
         },
-        // 世界空间布局
         layout: {
             worldWidth: {
-                normal: 20,
-                compact: 16,
+                normal: 16.5,
+                compact: 13.5,
             },
             titleY: {
-                normal: 4.0,
-                compact: 8.0,
+                normal: 4.6,
+                compact: 5.4,
             },
             usernameY: {
-                normal: 2.0,
-                compact: 2.0,
+                normal: 1.2,
+                compact: 1.2,
             },
             zOffset: 0,
         },

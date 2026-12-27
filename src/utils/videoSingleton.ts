@@ -124,3 +124,5 @@ export const disposeVideoSingleton = (): void => {
     currentUrl = null;
     isInitialized = false;
 };
+
+export const getVideoElement = (): HTMLVideoElement | null => video;

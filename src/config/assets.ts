@@ -24,16 +24,16 @@ export const ASSET_CONFIG = {
    * Font assets
    */
   fonts: {
-    star: '/fonts/MerryChristmasStar-dJnR.ttf',
-    flake: '/fonts/MerryChristmasFlake-mJY9.ttf',
-    scatter: '/fonts/SairaStencilOne-Regular.ttf',
-    chinese: '/fonts/WDXLLubrifontSC-Regular.ttf',
+    star: '/fonts/MerryChristmasStar-dJnR.woff2',
+    flake: '/fonts/MerryChristmasFlake-mJY9.woff2',
+    scatter: '/fonts/SairaStencilOne-Regular.woff2',
+    chinese: '/fonts/WDXL3D-Troika.woff',
   },
   /**
    * Placeholder images
    */
   placeholders: {
-    photoSeed: 'https://picsum.photos/seed/{seed}/300/360',
+    photoSeed: '/photos/IMG_1483.webp',
   },
 
   /**

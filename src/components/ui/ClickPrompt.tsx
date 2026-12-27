@@ -56,8 +56,8 @@ export const ClickPrompt: React.FC<ClickPromptProps> = ({
                     onClick={onClick}
                     aria-label="Click to light up the Christmas tree - 点击屏幕点亮圣诞树"
                 >                    <motion.div animate={{
-                    opacity: breathe.opacity,
-                    scale: breathe.scale,
+                    opacity: [...breathe.opacity],
+                    scale: [...breathe.scale],
                 }}
                     transition={{
                         duration: animation.breatheDuration,
@@ -72,8 +72,8 @@ export const ClickPrompt: React.FC<ClickPromptProps> = ({
                             <motion.div
                                 className="absolute inset-0 -m-1 md:-m-2 rounded-full border-2 border-amber-400/30"
                                 animate={{
-                                    scale: pulse.scale,
-                                    opacity: pulse.opacity,
+                                    scale: [...pulse.scale],
+                                    opacity: [...pulse.opacity],
                                 }}
                                 transition={{
                                     duration: animation.pulseDuration,
@@ -96,7 +96,7 @@ export const ClickPrompt: React.FC<ClickPromptProps> = ({
                         {/* Decorative arrow */}
                         {showArrow && (
                             <motion.div
-                                animate={{ y: arrow.bounce }}
+                                animate={{ y: [...arrow.bounce] }}
                                 transition={{ duration: animation.arrowBounceDuration, repeat: Infinity }}
                                 className="text-amber-400 text-xl md:text-2xl"
                             >

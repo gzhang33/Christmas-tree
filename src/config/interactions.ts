@@ -87,9 +87,9 @@ export const INTERACTION_CONFIG = {
         },
         ranges: {
             particleCount: {
-                min: 100000,
-                max: 1000000,
-                step: 25000,
+                min: 60000,
+                max: 500000,
+                step: 20000,
             },
             rotationSpeed: {
                 min: 0,
@@ -119,15 +119,15 @@ export const INTERACTION_CONFIG = {
             pattern: /^[\u4e00-\u9fa5a-zA-Z0-9_\-\s]+$/,
         },
         errorMessages: {
-            empty: '请输入您的名称 / Please enter your name',
-            tooLong: (max: number) => `名称不能超过 ${max} 个字符 / Name cannot exceed ${max} characters`,
-            invalidChars: '名称只能包含中英文、数字、下划线、连字符和空格 / Name can only contain letters, numbers, underscores, hyphens and spaces',
-            submitFailed: '提交失败，请重试 / Submit failed, please try again',
+            empty: '写下你的名字，开启专属圣诞树',
+            tooLong: (max: number) => `名字不能超过 ${max} 个字符`,
+            invalidChars: '支持中文、英文、数字、空格、下划线和连字符',
+            submitFailed: '出了点小问题，请再试一次',
         },
         animation: {
-            modalFadeDuration: 0.5,         // 模态框淡入淡出 (秒)
-            contentDelay: 0.2,              // 内容延迟出现 (秒)
-            contentDuration: 0.5,           // 内容动画时长 (秒)
+            modalFadeDuration: 0.4,
+            contentDelay: 0.08,
+            contentDuration: 0.4,
         },
     },
 } as const;

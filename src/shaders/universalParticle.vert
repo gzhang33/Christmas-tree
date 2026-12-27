@@ -19,7 +19,8 @@
 uniform float uTime;
 uniform int uPhase;           // Current animation phase
 uniform float uProgress;      // Progress within current phase (0.0 - 1.0)
-uniform float uBaseSize;      // Base particle size
+uniform float uBaseSize;
+uniform float uGlobalAlpha;      // Base particle size
 
 // Color uniforms
 uniform vec3 uTextColor;      // Text phase color
@@ -332,7 +333,7 @@ void main() {
         // This enables dynamic color switching via uniform without CPU buffer updates
         float colorVariance = aRandom * 0.4 - 0.2; // Range: -0.2 to +0.2
         vec3 dustColorWithVariance = uDustColor + vec3(colorVariance * 0.3, colorVariance * 0.1, colorVariance * 0.2);
-        color = dustColorWithVariance * (1.0 + flicker * 0.3);
+        color = dustColorWithVariance * (1.18 + flicker * 0.42);
         size = aSize;
         
         // Fade edges based on spiral position
@@ -352,7 +353,7 @@ void main() {
     
     // === OUTPUT ===
     vColor = color;
-    vAlpha = alpha;
+    vAlpha = alpha * uGlobalAlpha;
     
     // Early discard for invisible particles
     if (vAlpha <= 0.01) {

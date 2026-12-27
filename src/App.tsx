@@ -1,317 +1,175 @@
 import React, { useState, useCallback, useRef, useEffect, useMemo } from 'react';
-import { Controls } from './components/ui/Controls.tsx';
-import { DebugStore } from './components/ui/DebugStore.tsx';
-import { LandingFlowController } from './components/ui/LandingFlowController.tsx';
-import { ClickPrompt } from './components/ui/ClickPrompt.tsx';
-import { ActionHint } from './components/ui/ActionHint.tsx';
-import { LandingTitle } from './components/ui/LandingTitle.tsx';
-import UsernameTransition from './components/ui/UsernameTransition.tsx';
-import { BackgroundMusicPlayer } from './components/ui/BackgroundMusicPlayer.tsx';
-import { AppConfig, PhotoData, UIState } from './types.ts';
-import { PerformanceOverlay } from './components/canvas/PerformanceMonitor.tsx';
-import { useStore } from './store/useStore.ts';
-import { LandingFlowProvider } from './contexts/LandingFlowContext.tsx';
+import { Controls } from './components/ui/Controls';
+import { DebugStore } from './components/ui/DebugStore';
+import { LandingFlowController } from './components/ui/LandingFlowController';
+import { ActionHint } from './components/ui/ActionHint';
+import { LandingTitle } from './components/ui/LandingTitle';
+import UsernameTransition from './components/ui/UsernameTransition';
+import { BackgroundMusicPlayer } from './components/ui/BackgroundMusicPlayer';
+import { AppConfig, PhotoData, UIState } from './types';
+import { PerformanceOverlay } from './components/canvas/PerformanceMonitor';
+import { useStore } from './store/useStore';
+import { LandingFlowProvider } from './contexts/LandingFlowContext';
 import { SceneContainer } from './components/layout/SceneContainer';
 import { useShareSystem } from './hooks/useShareSystem';
 import { PHOTO_WALL_CONFIG } from './config/photoConfig';
 import { getResponsiveValue } from './utils/responsiveUtils';
-import { PARTICLE_CONFIG } from './config/particles';
 import { initGlobalGyroscope } from './hooks/useGyroscope';
 import { useBackgroundHandler } from './hooks/useBackgroundHandler';
 import './index.css';
 
-// === POST-PROCESSING PIPELINE (Per Specification) ===
-// 1. HDR color conversion (handled by Three.js tone mapping)
-// 2. Dual-layer Bloom (main threshold 0.4 / highlight threshold 0.85)
-// 3. Screen-space volumetric light (simulated via bloom)
-// 4. Dynamic exposure adjustment (tone mapping exposure)
-// 5. Cinematic vignette
-
 function App() {
-  // Global State from Zustand Store
-  const particleCount = useStore((state) => state.particleCount);
-  const isExploded = useStore((state) => state.isExploded);
-  const triggerExplosion = useStore((state) => state.triggerExplosion);
-  const resetExplosion = useStore((state) => state.resetExplosion);
-  const landingPhase = useStore((state) => state.landingPhase);
-  const hoveredPhotoInstanceId = useStore((state) => state.hoveredPhotoInstanceId);
-  const treeMorphState = useStore((state) => state.treeMorphState);
+    const particleCount = useStore((s) => s.particleCount);
+    const isExploded = useStore((s) => s.isExploded);
+    const triggerExplosion = useStore((s) => s.triggerExplosion);
+    const resetExplosion = useStore((s) => s.resetExplosion);
+    const landingPhase = useStore((s) => s.landingPhase);
+    const hoveredPhotoInstanceId = useStore((s) => s.hoveredPhotoInstanceId);
+    const activePhoto = useStore((s) => s.activePhoto);
+    const playingVideoInHover = useStore((s) => s.playingVideoInHover);
+    const treeMorphState = useStore((s) => s.treeMorphState);
+    const setActiveParticleCount = useStore((s) => s.setActiveParticleCount);
 
-  // Background handler - pauses music/video/rendering when tab is hidden
-  useBackgroundHandler();
+    useBackgroundHandler();
 
-  // Local State (not in global store)
-  const [photos, setPhotos] = useState<PhotoData[]>([]);
-  const [showPerformance, setShowPerformance] = useState(false);
-  const [performanceData, setPerformanceData] = useState({
-    fps: 60,
-    frameTime: 16.67,
-  });
-  const [isHeroTextCompact, setIsHeroTextCompact] = useState(false);
+    const [photos, setPhotos] = useState<PhotoData[]>([]);
+    const [showPerformance, setShowPerformance] = useState(false);
+    const showPerfRef = useRef(showPerformance);
+    showPerfRef.current = showPerformance;
+    const [performanceData, setPerformanceData] = useState({ fps: 60, frameTime: 16.67 });
+    const [controlsOpen, setControlsOpen] = useState(false);
+    const handleControlsOpenChange = useCallback((open: boolean) => setControlsOpen(open), []);
 
-  // Local config (non-persisted settings)
-  const [config, setConfig] = useState<AppConfig>({
-    snowDensity: 1500,
-    rotationSpeed: 0.6,
-    photoSize: 1.5,
-    explosionRadius: 30,
-    snowSpeed: 1.2,
-    windStrength: 0.4,
-    photoCount: getResponsiveValue(PHOTO_WALL_CONFIG.count),
-  });
-
-  // Audio State (simplified - managed by BackgroundMusicPlayer)
-  const [isMuted, setIsMuted] = useState(false);
-  const toggleMute = useCallback(() => {
-    setIsMuted(prev => !prev);
-  }, []);
-  const unmute = useCallback(async () => {
-    setIsMuted(false);
-  }, []);
-
-  // Share System Hook
-  const { generateShareUrl } = useShareSystem({
-    photos,
-    config,
-    setPhotos,
-    setConfig
-  });
-
-  // Estimate total particles
-  const estimatedParticleCount = useMemo(() => Math.floor(
-    particleCount * 1.5 + // Tree particles (entity + glow)
-    3000 + // Ornaments
-    5500 + // Gifts
-    config.snowDensity + // Snow
-    1200 + // Magic dust
-    (useStore.getState().photoCount || config.photoCount) * 0.1 // Contribution from photo sea
-  ), [particleCount, config.snowDensity, config.photoCount]);
-
-  // Calculate actual active particle counts for each system
-  const actualSnowCount = useMemo(() =>
-    Math.max(0, Math.floor(config.snowDensity || 0)),
-    [config.snowDensity]
-  );
-
-  const actualMagicDustCount = useMemo(() =>
-    Math.floor(Math.max(
-      estimatedParticleCount * PARTICLE_CONFIG.ratios.magicDust,
-      PARTICLE_CONFIG.minCounts.magicDust
-    )),
-    [estimatedParticleCount]
-  );
-
-  // Update active particle count in store (Tree particles count + Snow + MagicDust)
-  // TreeParticles component updates treeParticleCount, we calculate total active particles here
-  const treeParticleCount = useStore((state) => state.treeParticleCount);
-  const setActiveParticleCount = useStore((state) => state.setActiveParticleCount);
-
-  useEffect(() => {
-    // TreeParticles and MagicDust are only rendered in 'morphing' or 'tree' phase
-    const isTreePhaseActive = landingPhase === 'morphing' || landingPhase === 'tree';
-
-    // Only count tree particles if TreeParticles component is rendered
-    const activeTreeParticles = isTreePhaseActive ? treeParticleCount : 0;
-
-    // Only include MagicDust when in morphing or tree phase
-    const activeMagicDust = isTreePhaseActive ? actualMagicDustCount : 0;
-
-    // Snow is always active in all phases
-
-    // Total = TreeParticles (conditional) + Snow (always) + MagicDust (conditional)
-    const total = activeTreeParticles + actualSnowCount + activeMagicDust;
-
-    // Update the total active particle count
-    setActiveParticleCount(total);
-
-    // 如果需要调试，可以这样写：
-    // if (process.env.NODE_ENV === 'development') {
-    //   console.log('[ActiveParticles] Phase:', landingPhase, '| Tree:', activeTreeParticles, '| Snow:', actualSnowCount, '| MagicDust:', activeMagicDust, '| Total:', total);
-    // }
-  }, [treeParticleCount, actualSnowCount, actualMagicDustCount, landingPhase, setActiveParticleCount]);
-
-  useEffect(() => {
-    const handleResize = () => {
-      setIsHeroTextCompact(window.innerWidth < 900);
-    };
-    handleResize();
-    window.addEventListener('resize', handleResize);
-    return () => window.removeEventListener('resize', handleResize);
-  }, []);
-
-  // Initialize global gyroscope listener for mobile tilt effects
-  useEffect(() => {
-    const cleanup = initGlobalGyroscope();
-    return cleanup;
-  }, []);
-
-  // Keyboard shortcut for performance panel (` key or F3)
-  useEffect(() => {
-    const handleKeyDown = (e: KeyboardEvent) => {
-      if (e.key === '`' || e.key === 'F3') {
-        e.preventDefault();
-        setShowPerformance((prev) => !prev);
-      }
-    };
-
-    window.addEventListener('keydown', handleKeyDown);
-    return () => window.removeEventListener('keydown', handleKeyDown);
-  }, []);
-
-  // Handlers
-  const updateConfig = useCallback((key: keyof AppConfig, value: any) => {
-    setConfig((prev) => ({ ...prev, [key]: value }));
-  }, []);
-
-  const toggleExplosion = useCallback(() => {
-    if (isExploded) {
-      resetExplosion();
-    } else {
-      triggerExplosion();
-    }
-  }, [isExploded, triggerExplosion, resetExplosion]);
-
-  const addPhotos = useCallback((input: FileList | string[]) => {
-    let newPhotos: PhotoData[] = [];
-
-    if (input instanceof FileList) {
-      newPhotos = Array.from(input).map((file) => ({
-        id: Math.random().toString(36).substring(2, 9),
-        url: URL.createObjectURL(file), // Local preview
-      }));
-    } else if (Array.isArray(input)) {
-      // Handle direct URL strings (e.g. from Cloudinary)
-      newPhotos = input.map((url) => ({
-        id: Math.random().toString(36).substring(2, 9),
-        url: url,
-      }));
-    }
-
-    setPhotos((prev) => [...prev, ...newPhotos]);
-  }, []);
-
-  // Track current photos in a ref for cleanup on unmount
-  const photosRef = useRef<PhotoData[]>(photos);
-  photosRef.current = photos;
-
-  // Cleanup ObjectURLs when photos are removed
-  const prevPhotosRef = useRef<PhotoData[]>([]);
-  useEffect(() => {
-    const prevPhotos = prevPhotosRef.current;
-    const currentPhotoIds = new Set(photos.map((p) => p.id));
-
-    // Revoke URLs for photos that were removed
-    prevPhotos.forEach((photo) => {
-      if (!currentPhotoIds.has(photo.id)) {
-        URL.revokeObjectURL(photo.url);
-      }
+    const [config, setConfig] = useState<AppConfig>({
+        snowDensity: 800,
+        rotationSpeed: 0.6,
+        photoSize: 1.5,
+        explosionRadius: 30,
+        snowSpeed: 1.2,
+        windStrength: 0.4,
+        photoCount: getResponsiveValue(PHOTO_WALL_CONFIG.count),
     });
 
-    // Update ref for next comparison (create a shallow copy)
-    prevPhotosRef.current = [...photos];
-  }, [photos]);
+    const [isMuted, setIsMuted] = useState(false);
+    const toggleMute = useCallback(() => setIsMuted(prev => !prev), []);
+    const unmute = useCallback(async () => { setIsMuted(false); }, []);
 
-  // Cleanup all ObjectURLs on component unmount
-  useEffect(() => {
-    return () => {
-      photosRef.current.forEach((photo) => {
-        URL.revokeObjectURL(photo.url);
-      });
-    };
-  }, []);
+    const { generateShareUrl } = useShareSystem({ photos, config, setPhotos, setConfig });
 
-  const handlePerformanceUpdate = useCallback((data: any) => {
-    setPerformanceData((prev) => ({ ...prev, ...data }));
-  }, []);
+    const estimatedParticleCount = useMemo(
+        () => Math.floor(particleCount + config.snowDensity + 3400),
+        [particleCount, config.snowDensity]
+    );
 
-  // Optimized UI State
-  const uiState: UIState = useMemo(() => ({
-    isExploded,
-    toggleExplosion,
-    photos,
-    addPhotos,
-    config,
-    updateConfig,
-    isMuted,
-    toggleMute,
-    generateShareUrl,
-  }), [
-    isExploded,
-    toggleExplosion,
-    photos,
-    addPhotos,
-    config,
-    updateConfig,
-    isMuted,
-    toggleMute,
-    generateShareUrl
-  ]);
+    // 里程碑式更新展示粒子数（不订阅每帧进度）
+    useEffect(() => {
+        const active = landingPhase === 'morphing' || landingPhase === 'tree';
+        setActiveParticleCount((active ? particleCount + 3000 : 0) + Math.floor(config.snowDensity || 0));
+    }, [particleCount, config.snowDensity, landingPhase, setActiveParticleCount]);
 
-  return (
-    <LandingFlowProvider>
-      <div className="w-full h-screen relative bg-black overflow-hidden">
-        {/* 3D Canvas Scene */}
-        <SceneContainer
-          uiState={uiState}
-          config={config}
-          estimatedParticleCount={estimatedParticleCount}
-          onPerformanceUpdate={handlePerformanceUpdate}
-        />
+    useEffect(() => initGlobalGyroscope(), []);
 
-        {/* UI Overlay - only shown in tree phase */}
-        {landingPhase === 'tree' && <Controls uiState={uiState} />}
+    useEffect(() => {
+        const onKeyDown = (e: KeyboardEvent) => {
+            if (e.key === '`' || e.key === 'F3') {
+                e.preventDefault();
+                setShowPerformance(v => !v);
+            }
+        };
+        window.addEventListener('keydown', onKeyDown);
+        return () => window.removeEventListener('keydown', onKeyDown);
+    }, []);
 
-        {/* Tree Idle Hint - Click to reveal photos */}
-        <ActionHint
-          isVisible={landingPhase === 'tree' && !isExploded && !hoveredPhotoInstanceId}
-          text="Click"
-          subText="点击"
-          position="bottom-center"
-          onClick={triggerExplosion}
-        />
+    const updateConfig = useCallback((key: keyof AppConfig, value: any) => {
+        setConfig(prev => ({ ...prev, [key]: value }));
+    }, []);
 
-        {/* Photo Sea Hint - Double click to restore (only in Photo Sea idle state) */}
-        <ActionHint
-          isVisible={landingPhase === 'tree' && isExploded && treeMorphState === 'idle'}
-          text="Double Click to restore"
-          subText="双击还原"
-          position="bottom-center"
-          onDoubleClick={resetExplosion}
-        />
+    const toggleExplosion = useCallback(() => {
+        if (useStore.getState().landingPhase !== 'tree') return;
+        if (isExploded) resetExplosion();
+        else triggerExplosion();
+    }, [isExploded, triggerExplosion, resetExplosion]);
 
-        {/* Debug Store Panel (F4 to toggle) */}
-        <DebugStore performanceData={performanceData} />
+    const addPhotos = useCallback((input: FileList | string[]) => {
+        const newPhotos: PhotoData[] = input instanceof FileList
+            ? Array.from(input).map(file => ({ id: Math.random().toString(36).slice(2, 9), url: URL.createObjectURL(file) }))
+            : input.map(url => ({ id: Math.random().toString(36).slice(2, 9), url }));
+        setPhotos(prev => [...prev, ...newPhotos]);
+    }, []);
 
-        {/* Landing Flow Controller - handles name input, click prompts */}
-        <LandingFlowController
-          onPhaseChange={(phase) => {
-            // 如果需要在阶段变化时执行某些逻辑，在这里添加
-            // 否则可以完全移除这个 prop
-          }}
-          onAudioResume={async () => {
-            // Use the hook's unmute method to sync state and resume playback
-            await unmute();
-          }}
-        />
-        {/* Username Transition Animation - shown during entrance */}
-        <UsernameTransition />
+    const photosRef = useRef<PhotoData[]>(photos);
+    photosRef.current = photos;
+    const prevPhotosRef = useRef<PhotoData[]>([]);
 
-        {/* Landing Title - shown during entrance/text/morphing phases (2D canvas particles) */}
-        <LandingTitle />
+    useEffect(() => {
+        const prev = prevPhotosRef.current;
+        const currentIds = new Set(photos.map(p => p.id));
+        prev.forEach(p => { if (!currentIds.has(p.id)) URL.revokeObjectURL(p.url); });
+        prevPhotosRef.current = [...photos];
+    }, [photos]);
 
-        {/* Background Music Player - plays user-selected music from Controls */}
-        <BackgroundMusicPlayer isMuted={isMuted} />
+    useEffect(() => () => {
+        photosRef.current.forEach(p => URL.revokeObjectURL(p.url));
+    }, []);
 
-        {/* Performance Monitor Overlay */}
-        <PerformanceOverlay visible={showPerformance} data={performanceData} />
+    // 只在性能浮层打开时接收并落 state，避免每 0.5s 让整棵 App 树重渲染
+    const handlePerformanceUpdate = useCallback((data: any) => {
+        if (!showPerfRef.current) return;
+        setPerformanceData(prev => ({ ...prev, ...data }));
+    }, []);
 
-        {/* Particle Title removed from tree phase per user request */}
+    const uiState: UIState = useMemo(() => ({
+        isExploded,
+        toggleExplosion,
+        photos,
+        addPhotos,
+        config,
+        updateConfig,
+        isMuted,
+        toggleMute,
+        generateShareUrl,
+    }), [isExploded, toggleExplosion, photos, addPhotos, config, updateConfig, isMuted, toggleMute, generateShareUrl]);
 
-        {/* Decorative corner gradient */}
+    const handlePhaseChange = useCallback(() => {}, []);
 
-      </div>
-    </LandingFlowProvider>
-  );
+    return (
+        <LandingFlowProvider>
+            <div className="relative w-full h-screen overflow-hidden bg-[#060B16]">
+                <SceneContainer
+                    uiState={uiState}
+                    config={config}
+                    estimatedParticleCount={estimatedParticleCount}
+                    onPerformanceUpdate={handlePerformanceUpdate}
+                />
+
+                {landingPhase === 'tree' && <Controls uiState={uiState} onOpenChange={handleControlsOpenChange} />}
+
+                {/* 提示互斥显示：树态引导点击圣诞树，照片海态引导点击回忆与双击还原 */}
+                <ActionHint
+                    isVisible={landingPhase === 'tree' && !isExploded && !controlsOpen}
+                    text="轻触圣诞树"
+                    subText="绽放这份专属回忆"
+                    position="bottom-center"
+                    onClick={triggerExplosion}
+                />
+                <ActionHint
+                    isVisible={landingPhase === 'tree' && isExploded && treeMorphState === 'idle' && !hoveredPhotoInstanceId && !activePhoto && !playingVideoInHover && !controlsOpen}
+                    text="双击背景，回到圣诞树"
+                    subText="点击照片播放回忆"
+                    position="bottom-center"
+                    onDoubleClick={resetExplosion}
+                />
+
+                <DebugStore performanceData={performanceData} />
+
+                <LandingFlowController onPhaseChange={handlePhaseChange} onAudioResume={unmute} />
+                <UsernameTransition />
+                <LandingTitle />
+                <BackgroundMusicPlayer isMuted={isMuted} />
+                <PerformanceOverlay visible={showPerformance} data={performanceData} />
+            </div>
+        </LandingFlowProvider>
+    );
 }
 
 export default App;

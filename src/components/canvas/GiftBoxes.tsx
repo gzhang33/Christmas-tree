@@ -1,192 +1,112 @@
 /**
  * GiftBoxes Component
- * 
- * Independent gift box rendering component that loads and displays
- * 3D gift box GLB models. Separated from TreeParticles for:
- * - Earlier rendering (text phase instead of morphing phase)
- * - Synchronized appearance with Floor component
- * - Independent opacity animation control
- * 
- * Features:
- * - Loads GLB models via useGLTF (cached by drei)
- * - Renders in entrance/text/morphing/tree phases
- * - Full opacity in text phase for proper display
+ * 树下 3D 礼盒：使用本地优化后的 GLB，入场随树成形浮现，爆炸时随之收起。
  */
-
-import React, { useMemo, useEffect, useRef } from 'react';
+import React, { useMemo, useRef } from 'react';
 import * as THREE from 'three';
 import { useGLTF } from '@react-three/drei';
 import { useFrame } from '@react-three/fiber';
-import { SkeletonUtils } from 'three-stdlib';
 import { useStore } from '../../store/useStore';
-import { GIFT_MODELS, GIFT_BOX_CONFIGS, calculateGiftPosition } from '../../config/giftBoxes';
-import { PARTICLE_CONFIG } from '../../config/particles';
+import { GIFT_MODELS, GIFT_BOX_CONFIGS, GIFT_FLOOR_Y } from '../../config/giftBoxes';
+import { treeMotion } from '../../utils/treeMotion';
 
-/**
- * Individual gift mesh with auto-scaling to fit target dimensions
- * Handles its own opacity animation based on landing phase
- */
-const GiftMesh = React.memo(({
-    scene,
-    width,
-    height,
-    position,
-    rotation,
-}: {
-    scene: THREE.Group;
-    width: number;
-    height: number;
+interface PreparedGift {
+    object: THREE.Object3D;
     position: [number, number, number];
-    rotation: number;
-}) => {
-    const materialsRef = useRef<THREE.Material[]>([]);
-    const currentOpacityRef = useRef(1);
+    rotationY: number;
+}
 
-    const clonedScene = useMemo(() => {
-        // Clone the scene to allow independent transforms
-        const clone = SkeletonUtils.clone(scene);
+const PreparedGiftMesh: React.FC<{ item: PreparedGift }> = React.memo(({ item }) => {
+    return <primitive object={item.object} position={item.position} rotation={[0, item.rotationY, 0]} />;
+});
+PreparedGiftMesh.displayName = 'PreparedGiftMesh';
 
-        // Compute bounding box to auto-scale
-        const box = new THREE.Box3().setFromObject(clone);
-        const size = new THREE.Vector3();
-        box.getSize(size);
+export const GiftBoxes: React.FC = () => {
+    const groupRef = useRef<THREE.Group>(null);
+    const giftGltfs = useGLTF(GIFT_MODELS);
+    const isExploded = useStore((s) => s.isExploded);
+    const isExplodedRef = useRef(isExploded);
+    isExplodedRef.current = isExploded;
 
-        // Calculate scale to fit target dimensions
-        const sx = size.x > 0 ? width / size.x : 1;
-        const sy = size.y > 0 ? height / size.y : 1;
-        const sz = size.z > 0 ? width / size.z : 1;
+    const gltfArray = useMemo(() => (Array.isArray(giftGltfs) ? giftGltfs : [giftGltfs]), [giftGltfs]);
 
-        // Apply scale to root
-        clone.scale.set(sx, sy, sz);
+    // 准备模型：每个模型独立 clone 材质/组，归一化到底面中心为原点
+    const preparedGifts = useMemo<PreparedGift[]>(() => {
+        return GIFT_BOX_CONFIGS.map((cfg): PreparedGift | null => {
+            const src = gltfArray[cfg.modelIndex % gltfArray.length];
+            if (!src?.scene) return null;
+            const clone = src.scene.clone(true);
 
-        return clone;
-    }, [scene, width, height]);
-
-    // Collect materials on mount and set transparent
-    useEffect(() => {
-        const mats: THREE.Material[] = [];
-        clonedScene.traverse((child) => {
-            if ((child as THREE.Mesh).isMesh) {
+            // 共享几何体，仅克隆并固定材质为不透明（避免透明排序闪烁）
+            const matMap = new Map<string, THREE.Material>();
+            clone.traverse((child) => {
                 const mesh = child as THREE.Mesh;
-                const materials = Array.isArray(mesh.material) ? mesh.material : [mesh.material];
-                materials.forEach(mat => {
-                    if (mat) {
-                        // FIX: Forces opaque rendering to resolve Z-fighting with transparent tree particles.
-                        // Opaque objects are drawn first and write depth, ensuring correct occlusion.
-                        mat.transparent = false;
-                        mat.opacity = 1;
-                        // mat.depthWrite = true; // Default is true for opaque objects
-                        mats.push(mat);
-                    }
-                });
-            }
-        });
-        materialsRef.current = mats;
-    }, [clonedScene]);
+                if (!mesh.isMesh) return;
+                const convert = (m: THREE.Material) => {
+                    const existing = matMap.get(m.uuid);
+                    if (existing) return existing;
+                    const c = m.clone();
+                    c.transparent = false;
+                    c.opacity = 1;
+                    c.needsUpdate = true;
+                    matMap.set(m.uuid, c);
+                    return c;
+                };
+                mesh.material = Array.isArray(mesh.material) ? mesh.material.map(convert) : convert(mesh.material);
+            });
 
-    // Update material opacity every frame based on landing phase
-    useFrame((_, delta) => {
-        // Gift boxes are always fully visible (100% opacity) in all phases
-        // Opacity animation disabled to support opaque rendering (fix for occlusion bugs)
-        /*
-        const targetOpacity = 1;
+            const box = new THREE.Box3().setFromObject(clone);
+            const size = new THREE.Vector3();
+            box.getSize(size);
+            const sx = size.x > 0.001 ? cfg.w / size.x : 1;
+            const sy = size.y > 0.001 ? cfg.h / size.y : 1;
+            const sz = size.z > 0.001 ? cfg.w / size.z : 1;
+            clone.scale.set(sx, sy, sz);
 
-        // Smooth lerp to target
-        currentOpacityRef.current = THREE.MathUtils.lerp(
-            currentOpacityRef.current,
-            targetOpacity,
-            delta * 4 // Fast transition
-        );
+            const box2 = new THREE.Box3().setFromObject(clone);
+            const center = new THREE.Vector3();
+            box2.getCenter(center);
+            // 将模型的底面中心平移到父节点原点
+            clone.position.x -= center.x;
+            clone.position.z -= center.z;
+            clone.position.y -= box2.min.y;
 
-        // Apply to all materials
-        materialsRef.current.forEach(mat => {
-            mat.opacity = currentOpacityRef.current;
-        });
-        */
+            const wrapper = new THREE.Group();
+            wrapper.add(clone);
+            return {
+                object: wrapper as THREE.Group,
+                position: [cfg.x, 0, cfg.z] as [number, number, number],
+                rotationY: cfg.rotation,
+            };
+        }).filter((g): g is PreparedGift => g !== null);
+    }, [gltfArray]);
+
+    // 单循环控制整体缩放与可见性：仅在树态出现，爆炸时收起，不触发 React 重渲染
+    useFrame(() => {
+        const g = groupRef.current;
+        if (!g) return;
+        const { landingPhase } = useStore.getState();
+        const activeInPhase = landingPhase === 'morphing' || landingPhase === 'tree';
+        // progress = 0 表示树完全成形；progress 越大越靠近爆炸消散态
+        const treePresence = activeInPhase ? THREE.MathUtils.clamp(1 - treeMotion.progress * 1.9, 0, 1) : 0;
+        const targetScale = activeInPhase && !isExplodedRef.current
+            ? THREE.MathUtils.smoothstep(treePresence, 0, 1)
+            : THREE.MathUtils.smoothstep(treePresence, 0, 1);
+        g.visible = targetScale > 0.015;
+        if (g.visible) {
+            const s = targetScale;
+            g.scale.set(s, s, s);
+            g.position.y = GIFT_FLOOR_Y - 0.01;
+        }
     });
 
-    // Cleanup cloned scene resources on unmount
-    useEffect(() => {
-        return () => {
-            clonedScene.traverse((child) => {
-                if ((child as THREE.Mesh).isMesh) {
-                    const mesh = child as THREE.Mesh;
-                    mesh.geometry?.dispose();
-                    if (Array.isArray(mesh.material)) {
-                        mesh.material.forEach(m => m.dispose());
-                    } else {
-                        mesh.material?.dispose();
-                    }
-                }
-            });
-        };
-    }, [clonedScene]);
+    if (preparedGifts.length === 0) return null;
 
     return (
-        <primitive
-            object={clonedScene}
-            position={position}
-            rotation={[0, rotation, 0]}
-        />
-    );
-});
-
-GiftMesh.displayName = 'GiftMesh';
-
-/**
- * Main GiftBoxes component
- * Renders all gift boxes - opacity handled by each GiftMesh individually
- */
-export const GiftBoxes: React.FC = () => {
-    const landingPhase = useStore((state) => state.landingPhase);
-
-    // Load all GLB models (cached by drei)
-    const giftGltfs = useGLTF(GIFT_MODELS);
-
-    // Log when models are loaded
-    useEffect(() => {
-        const gltfArray = Array.isArray(giftGltfs) ? giftGltfs : [giftGltfs];
-        if (gltfArray.length > 0 && PARTICLE_CONFIG.performance.enableDebugLogs) {
-            console.log(`[GiftBoxes] ${GIFT_MODELS.length} GLB models loaded in phase: ${landingPhase}`);
-        }
-    }, [giftGltfs, landingPhase]);
-
-    // Calculate positions for all gift boxes
-    const giftPositions = useMemo(() => {
-        return GIFT_BOX_CONFIGS.map(config => ({
-            config,
-            position: calculateGiftPosition(config, PARTICLE_CONFIG.treeBase.centerY),
-        }));
-    }, []);
-
-    // Normalize giftGltfs to array
-    const gltfArray = useMemo(() => {
-        return Array.isArray(giftGltfs) ? giftGltfs : [giftGltfs];
-    }, [giftGltfs]);
-
-    // Don't render if models aren't loaded yet
-    if (!gltfArray || gltfArray.length === 0) {
-        return null;
-    }
-
-    return (
-        <group raycast={() => null}>
-            {giftPositions.map((gift, i) => {
-                // Deterministically pick a model based on index
-                const modelIndex = i % gltfArray.length;
-                const gltf = gltfArray[modelIndex];
-
-                return (
-                    <GiftMesh
-                        key={i}
-                        scene={gltf.scene}
-                        width={gift.config.w}
-                        height={gift.config.h}
-                        position={gift.position}
-                        rotation={gift.config.ang}
-                    />
-                );
-            })}
+        <group ref={groupRef} position={[0, GIFT_FLOOR_Y, 0]} visible={false} raycast={() => null}>
+            {preparedGifts.map((item, i) => (
+                <PreparedGiftMesh key={i} item={item} />
+            ))}
         </group>
     );
 };

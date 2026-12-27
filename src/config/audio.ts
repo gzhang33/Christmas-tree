@@ -13,7 +13,7 @@ export const AUDIO_CONFIG = {
     options: [
         {
             id: 'none',
-            name: 'No Music',
+            name: '关闭背景音乐',
             path: '',
         },
 

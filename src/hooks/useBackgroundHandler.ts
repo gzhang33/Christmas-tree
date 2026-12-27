@@ -7,7 +7,7 @@ import { PARTICLE_CONFIG } from '../config/particles';
 // This is critical for iOS where the process might be suspended almost immediately.
 declare global {
     interface Window {
-        __IS_BACKGROUND__: boolean;
+        __IS_BACKGROUND__?: boolean;
     }
 }
 

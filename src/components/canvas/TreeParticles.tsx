@@ -1,1827 +1,665 @@
-import React, { useRef, useMemo, useEffect, useState, useCallback } from "react"; // Added useCallback
+/**
+ * TreeParticles - 宇宙粒子圣诞树核心（单循环统一写入器）
+ *
+ * 设计要点：
+ * - 粒子几何与颜色解耦：换色仅更新 aColor buffer，不重建 16 万粒子几何或材质
+ * - 单一 useFrame(priority = -1)：指数阻尼驱动入场与爆炸消散，里程碑式同步 Zustand，不 60Hz 写 store
+ * - 爆炸时 dissipateOnly=false、所有粒子 localProgress 提前到达 1 并裁剪出裁剪空间，不留 40% 残影
+ * - 照片海交由 PhotoManagerOptimized 单循环驱动；UK 挂件用 4 个 InstancedMesh（4 draw calls）
+ */
+import React, { useMemo, useRef, useEffect, useLayoutEffect } from 'react';
+import { useFrame } from '@react-three/fiber';
+import * as THREE from 'three';
+import { useTexture } from '@react-three/drei';
+import { AppConfig, PhotoData } from '../../types.ts';
+import { useStore } from '../../store/useStore';
+import { PARTICLE_CONFIG } from '../../config/particles';
+import { COLOR_CONFIG } from '../../config/colors';
+import { ASSET_CONFIG } from '../../config/assets';
+import { ORNAMENT_CONFIG, type OrnamentType } from '../../config';
+import { generatePhotoPositions } from '../../utils/photoUtils';
+import { getTreeRadius, calculateErosionFactor } from '../../utils/treeUtils';
+import { getResponsiveValue } from '../../utils/responsiveUtils';
+import { GIFT_SPAWN_POINTS } from '../../config/giftBoxes';
+import { treeMotion } from '../../utils/treeMotion';
+import { PhotoManagerOptimized, type PhotoItem } from './PhotoManagerOptimized';
+import { TreeDecorations } from './TreeDecorations';
 
-import { useFrame, useThree } from "@react-three/fiber";
-import * as THREE from "three";
-import { AppConfig } from "../../types.ts";
-import { useStore } from "../../store/useStore";
-import { getOptimizedCloudinaryUrl } from "../../utils/cloudinaryUtils"; // NEW: Cloudinary Optimization
-import { COLOR_CONFIG } from "../../config/colors";
-import { PARTICLE_CONFIG } from "../../config/particles";
-import PhotoWorker from '../../workers/photoPositions.worker?worker'; // Import Worker
-import {
-  PHOTO_WALL_CONFIG,
-  PhotoPosition,
-} from "../../config/photoConfig";
-import { generatePhotoPositions } from "../../utils/photoUtils";
-import { getTreeRadius, calculateErosionFactor } from "../../utils/treeUtils";
-import { getResponsiveValue, isMobileViewport } from "../../utils/responsiveUtils";
-import { ORNAMENT_CONFIG, type OrnamentType } from "../../config";
-
-import particleVertexShader from "../../shaders/particle.vert?raw";
-import particleFragmentShader from "../../shaders/particle.frag?raw";
-import { PolaroidPhoto, masterPhotoMaterial } from "./PolaroidPhoto"; // NEW: Import masterPhotoMaterial for pool init
-import { PhotoManager, PhotoAnimationData } from "./PhotoManager"; // NEW: Import PhotoManager
-import { PhotoManagerOptimized } from "./PhotoManagerOptimized"; // Phase 2: Optimized version
-import { usePerformanceMonitor } from "../../utils/performanceMonitor"; // Performance monitoring
-import { TextureWarmup } from "./TextureWarmup"; // NEW: GPU texture pre-upload (Plan B)
-import { ASSET_CONFIG } from "../../config/assets";
-import { preloadTextures } from "../../utils/texturePreloader";
-
-import { PhotoData } from "../../types.ts";
-import { initPhotoMaterialPool, disposePhotoMaterialPool } from "../../utils/materialPool"; // NEW: Material pool
-import { initFrameMaterialPool, disposeFrameMaterialPool } from "../../utils/frameMaterialPool"; // NEW: Frame material pool
-import { SkeletonUtils } from "three-stdlib"; // NEW: For Model-to-Particle conversion & Scene cloning
-
-import { useGLTF, Image, useTexture } from "@react-three/drei"; // NEW: Load user models & Images
-import { GIFT_MODELS, GIFT_BOX_CONFIGS, calculateGiftPosition } from "../../config/giftBoxes";
-
-// GiftMesh component moved to GiftBoxes.tsx for independent rendering
+import particleVertexShader from '../../shaders/particle.vert?raw';
+import particleFragmentShader from '../../shaders/particle.frag?raw';
 
 interface TreeParticlesProps {
-  isExploded: boolean;
-  config: AppConfig;
-  onParticlesClick: () => void;
-  photos: PhotoData[];
-  visible?: boolean; // NEW: Controls overall visibility/activation
+    isExploded: boolean;
+    config: AppConfig;
+    onParticlesClick: () => void;
+    photos: PhotoData[];
+    visible?: boolean;
 }
 
-// === TEXTURE FACTORY ===
-
-
-
-
-
-const assignOrnamentType = ORNAMENT_CONFIG.distribution.getOrnamentType;
-
-/**
- * Calculate explosion target position in 3D space
- * Creates a spherical distribution for the photo cloud
- */
-const getExplosionTarget = (
-  explosionRadius: number,
-): [number, number, number] => {
-  const theta = Math.random() * Math.PI * 2;
-  const phi = Math.acos(Math.random() * 2 - 1);
-  const r = Math.random() * explosionRadius + 15;
-  return [
-    r * Math.sin(phi) * Math.cos(theta),
-    r * Math.sin(phi) * Math.sin(theta),
-    r * Math.cos(phi),
-  ];
+const mulberry32 = (seed: number) => {
+    let t = seed >>> 0;
+    return () => {
+        t += 0x6D2B79F5;
+        let r = Math.imul(t ^ (t >>> 15), 1 | t);
+        r ^= r + Math.imul(r ^ (r >>> 7), 61 | r);
+        return ((r ^ (r >>> 14)) >>> 0) / 4294967296;
+    };
 };
 
-// Note: calculateErosionFactor is imported from treeUtils for consistency with MagicDust
 
-/**
- * Calculate Bezier control point for explosion arc
- * Control Point = Start + Explosion Vector (radial outward * force)
- */
-const calculateControlPoint = (
-  start: [number, number, number],
-  end: [number, number, number],
-  explosionForce: number = 8.0,
-): [number, number, number] => {
-  // Direction from origin for radial explosion
-  const radialDir = [start[0], start[1], start[2]];
-  const radialLen = Math.sqrt(
-    radialDir[0] ** 2 + radialDir[1] ** 2 + radialDir[2] ** 2,
-  );
+// 松枝内部深色内芯：消除星点穿透树冠、赋予树冠立体厚度（1 个不透明 draw call，先写深度再画表面粒子）
+const CoreFoliage: React.FC = () => {
+    const meshRef = useRef<THREE.Mesh>(null);
+    const geometry = useMemo(() => {
+        const rings = 44;
+        const segs = 32;
+        const treeBottom = PARTICLE_CONFIG.treeBottomY;
+        const treeHeight = PARTICLE_CONFIG.treeHeight;
+        const positions: number[] = [];
+        const colors: number[] = [];
+        const indices: number[] = [];
 
-  if (radialLen > 0.001) {
-    radialDir[0] /= radialLen;
-    radialDir[1] /= radialLen;
-    radialDir[2] /= radialLen;
-  } else {
-    // Fallback to upward direction
-    radialDir[0] = 0;
-    radialDir[1] = 1;
-    radialDir[2] = 0;
-  }
+        const cBottom = new THREE.Color('#021B12');
+        const cTop = new THREE.Color('#0B4A2C');
+        const tmp = new THREE.Color();
 
-  // Add some randomization to the explosion direction
-  const randomOffset = [
-    (Math.random() - 0.5) * 2,
-    (Math.random() - 0.5) * 2,
-    (Math.random() - 0.5) * 2,
-  ];
-
-  // Control point is start + explosion vector
-  return [
-    start[0] + (radialDir[0] + randomOffset[0] * 0.3) * explosionForce,
-    start[1] + (radialDir[1] + randomOffset[1] * 0.3) * explosionForce + 2, // Slight upward bias
-    start[2] + (radialDir[2] + randomOffset[2] * 0.3) * explosionForce,
-  ];
-};
-
-// Size coefficients per ornament type
-const SIZE_COEFFICIENTS = ORNAMENT_CONFIG.sizeCoefficients || {};
-
-const ORNAMENT_IMAGE_MAP = ORNAMENT_CONFIG.imageMap || {};
-
-
-
-// === CUSTOM SHADER MATERIAL ===
-/**
- * Creates a custom ShaderMaterial for GPU-driven particle animation
- * Implements the GPU State Machine pattern from architecture.md
- * 
- * Dissipation animation parameters are sourced from PARTICLE_CONFIG.dissipation
- * to ensure synchronization with MagicDust particles.
- */
-const createParticleShaderMaterial = (
-  treeColor: THREE.Color,
-  texture: THREE.Texture | null,
-  baseSize: number = 0.55,
-  brightness: number = 1.0,
-  initialLandingPhase: string = 'text', // Added parameter
-): THREE.ShaderMaterial => {
-  return new THREE.ShaderMaterial({
-    vertexShader: particleVertexShader,
-    fragmentShader: particleFragmentShader,
-    uniforms: {
-      uProgress: { value: 0.0 },
-      uTime: { value: 0.0 },
-      uTreeColor: { value: treeColor },
-      uMap: { value: texture },
-      uBaseSize: { value: baseSize },
-      uBrightness: { value: brightness },
-      uBreatheFreq1: { value: PARTICLE_CONFIG.animation.breatheFrequency1 },
-      uBreatheFreq2: { value: PARTICLE_CONFIG.animation.breatheFrequency2 },
-      uBreatheFreq3: { value: PARTICLE_CONFIG.animation.breatheFrequency3 },
-      uBreatheAmp1: { value: PARTICLE_CONFIG.animation.breatheAmplitude1 },
-      uBreatheAmp2: { value: PARTICLE_CONFIG.animation.breatheAmplitude2 },
-      uBreatheAmp3: { value: PARTICLE_CONFIG.animation.breatheAmplitude3 },
-      uSwayFreq: { value: PARTICLE_CONFIG.animation.swayFrequency },
-      uSwayAmp: { value: PARTICLE_CONFIG.animation.swayAmplitude },
-      uGlobalAlpha: { value: 0.0 }, // Start invisible for fade-in
-      // Dual-layer particle system uniforms
-      uDissipateOnly: { value: PARTICLE_CONFIG.dissipation.dissipateOnly ? 1.0 : 0.0 },
-      uCoreLayerRatio: { value: PARTICLE_CONFIG.dissipation.coreLayerRatio },
-      uIsEntrance: { value: initialLandingPhase === 'morphing' ? 1.0 : 0.0 }, // Set dynamically
-      // Dissipation animation uniforms (synchronized with MagicDust)
-      uProgressMultiplier: { value: PARTICLE_CONFIG.dissipation.progressMultiplier },
-      uNoiseInfluence: { value: PARTICLE_CONFIG.dissipation.noiseInfluence },
-      uHeightInfluence: { value: PARTICLE_CONFIG.dissipation.heightInfluence },
-      uUpForce: { value: PARTICLE_CONFIG.dissipation.upForce },
-      uDriftAmplitude: { value: PARTICLE_CONFIG.dissipation.driftAmplitude },
-      uGrowPeakProgress: { value: PARTICLE_CONFIG.dissipation.growPeakProgress },
-      uGrowAmount: { value: PARTICLE_CONFIG.dissipation.growAmount },
-      uShrinkAmount: { value: PARTICLE_CONFIG.dissipation.shrinkAmount },
-      uFadeStart: { value: PARTICLE_CONFIG.dissipation.fadeStart },
-      uFadeEnd: { value: PARTICLE_CONFIG.dissipation.fadeEnd },
-      uExplosionFlash: { value: 0.0 }, // Burst of light during explosion
-      uSpeedVariation: { value: PARTICLE_CONFIG.dissipation.speedVariation },
-    },
-    transparent: true,
-    depthWrite: false,
-    blending: THREE.NormalBlending,
-    vertexColors: true,
-  });
-};
-
-// === DISSOLVING IMAGE COMPONENT ===
-const DissolvingImage = ({
-  url,
-  position,
-  scale,
-  rotation,
-  progressRef,
-  erosionFactor,
-}: {
-  url: string;
-  position: [number, number, number];
-  scale: [number, number] | number; // Updated type compatibility
-  rotation: [number, number, number];
-  progressRef: React.MutableRefObject<number>;
-  erosionFactor: number;
-}) => {
-  const meshRef = useRef<THREE.Mesh>(null);
-
-  useFrame((state, delta) => {
-    if (meshRef.current) {
-      // Access the material using 'any' to bypass TS check for 'opacity' on Material type
-      // The Image component uses a MeshBasicMaterial behind the scenes
-      const material = (meshRef.current.material as THREE.MeshBasicMaterial);
-
-      // Calculate opacity based on erosion logic
-      // If progress > erosionFactor, we are eroding.
-      // We want a sharp but smooth fade.
-      const progress = progressRef.current;
-
-      // Threshold: visible if progress <= erosionFactor
-      // Let's add a small smooth transition
-      const visibilityThreshold = erosionFactor * 0.8;
-      const fadeWidth = 0.15;
-
-      let alpha = 1.0;
-      if (progress > visibilityThreshold) {
-        // Fading out
-        // Normalized fade progress: 0 (start) -> 1 (fully faded)
-        const fadeProgress = (progress - visibilityThreshold) / fadeWidth;
-        alpha = 1.0 - Math.min(Math.max(fadeProgress, 0.0), 1.0);
-      } else {
-        // Fully visible
-        alpha = 1.0;
-      }
-
-      material.opacity = alpha;
-      material.transparent = true;
-      material.depthWrite = false; // Proper transparency rendering
-    }
-  });
-
-  return (
-    <Image
-      ref={meshRef}
-      url={url}
-      position={position}
-      scale={scale}
-      rotation={rotation}
-      transparent
-    />
-  );
-};
-
-// === MAIN COMPONENT ===
-const TreeParticlesComponent: React.FC<TreeParticlesProps> = ({
-  isExploded,
-  config,
-  onParticlesClick,
-  photos,
-  visible = true, // Default to true
-}) => {
-  // Global State
-  const treeColor = useStore((state) => state.treeColor);
-  const particleCount = useStore((state) => state.particleCount);
-  const photoCount = useStore((state) => state.photoCount);
-  const landingPhase = useStore((state) => state.landingPhase);
-  const treeMorphState = useStore((state) => state.treeMorphState); // NEW: For warmup timing
-  const { viewport } = useThree();
-
-  const globalAlphaRef = useRef(0.0);
-
-  // Phase 2: 性能监控 (始终初始化，通过内部逻辑控制启用)
-  const performanceMonitor = usePerformanceMonitor('PhotoWall');
-  useEffect(() => {
-    if (!PARTICLE_CONFIG.performance.enableDebugLogs) {
-      performanceMonitor.disable();
-    } else {
-      performanceMonitor.enable();
-    }
-  }, [performanceMonitor]);
-
-  // === GIFT BOX GLB MODELS ===
-  // GLB rendering moved to independent GiftBoxes component
-  // Only keeping giftGltfs for geometry extraction (used in particle effects)
-  const giftGltfs = useGLTF(GIFT_MODELS);
-
-  // Extract geometries from loaded GLTFs (for particle effects)
-  const giftGeometries = useMemo(() => {
-    const gltfArray = Array.isArray(giftGltfs) ? giftGltfs : [giftGltfs];
-    return gltfArray.map((gltf) => {
-      let geo: THREE.BufferGeometry | null = null;
-      gltf.scene.traverse((child) => {
-        if (!geo && (child as THREE.Mesh).isMesh) {
-          geo = (child as THREE.Mesh).geometry;
+        for (let i = 0; i <= rings; i++) {
+            const t = i / rings; // 0 bottom -> 1 top
+            const yBase = treeBottom + t * treeHeight;
+            const coneR = getTreeRadius(t) + Math.sin(yBase * 2.5) * 0.15;
+            const rCore = Math.max(0.015, coneR * 0.86);
+            // 与粒子裙边下垂抛物线一致（droop = distFromTrunk^2），内芯略低贴紧枝头内侧
+            const yCore = yBase - 0.86 * 0.86;
+            for (let j = 0; j <= segs; j++) {
+                const angle = (j / segs) * Math.PI * 2;
+                positions.push(Math.cos(angle) * rCore, yCore, Math.sin(angle) * rCore);
+                tmp.copy(cBottom).lerp(cTop, t);
+                // 朝前 +Z 略亮，背面略暗，产生柔和体积光感
+                const lit = 0.72 + 0.36 * (Math.sin(angle) * 0.5 + 0.5);
+                colors.push(tmp.r * lit, tmp.g * lit, tmp.b * lit);
+            }
         }
-      });
-      // Fallback if no mesh found
-      return geo || new THREE.BoxGeometry(1, 1, 1);
-    });
-  }, [giftGltfs]);
+        for (let i = 0; i < rings; i++) {
+            for (let j = 0; j < segs; j++) {
+                const a = i * (segs + 1) + j;
+                const b = a + segs + 1;
+                indices.push(a, b, a + 1, b, b + 1, a + 1);
+            }
+        }
+        const geo = new THREE.BufferGeometry();
+        geo.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
+        geo.setAttribute('color', new THREE.Float32BufferAttribute(colors, 3));
+        geo.setIndex(indices);
+        geo.computeVertexNormals();
+        return geo;
+    }, []);
 
-  // Local State
-  const [texturesLoaded, setTexturesLoaded] = React.useState(false);
-  const [poolsInitialized, setPoolsInitialized] = React.useState(false); // NEW: Track pool readiness
-  const preloadStartedRef = useRef<string | null>(null);
-  const initCleanupRef = useRef<(() => void) | null>(null); // NEW: Store cleanup for scheduled init
-  const explosionStartTimeRef = useRef(0);
+    React.useEffect(() => () => geometry.dispose(), [geometry]);
 
-  // Photo animation optimization: Use Map for O(1) updates, batch setState
-  const [photoAnimations, setPhotoAnimations] = useState<PhotoAnimationData[]>([]);
-  const animationMapRef = useRef<Map<number, PhotoAnimationData>>(new Map());
-  const pendingUpdateRef = useRef(false);
-
-  // Refs for each layer
-  const entityLayerRef = useRef<THREE.Points>(null);
-  const imageOrnamentsRef = useRef<THREE.Group>(null); // NEW: Group for image ornaments
-  const treeBaseRef = useRef<THREE.Points>(null);
-
-  // Shader material refs
-  const entityMaterialRef = useRef<THREE.ShaderMaterial | null>(null);
-  const treeBaseMaterialRef = useRef<THREE.ShaderMaterial | null>(null);
-
-  // Master material refs for pool initialization (need to be disposed separately)
-  const masterFrameMatRef = useRef<THREE.MeshStandardMaterial | null>(null);
-
-  // Stable animation registration callback (avoids recreation every render)
-  const onRegisterAnimation = useCallback((data: PhotoAnimationData) => {
-    // O(1) Map update instead of O(N) findIndex
-    animationMapRef.current.set(data.instanceId, data);
-    pendingUpdateRef.current = true; // Mark for batch update
-  }, []);
-
-  // Batch flush animation updates to avoid N setState calls
-  useEffect(() => {
-    if (!pendingUpdateRef.current) return;
-
-    // Convert Map to array (happens once for all registrations)
-    const animations = Array.from(animationMapRef.current.values());
-    setPhotoAnimations(animations);
-    pendingUpdateRef.current = false;
-  }); // Run after every render if pending
-
-  // Animation state
-  // Start exploded (1.5) if we are in morphing phase (Entrance)
-  // Otherwise 0.0 (Tree)
-  const isEntrance = useStore.getState().landingPhase === 'morphing';
-  const progressRef = useRef(isEntrance ? 0.81 : 0.0);
-
-  const targetProgressRef = useRef(0.0);
-  const rootRef = useRef<THREE.Group>(null);
-  const shakeIntensity = useRef(0);
-
-
-
-  // Textures
-  const particleTexture = useTexture('/textures/sparkle.png');
-
-
-  // === PHOTO DATA GENERATION (ASYNC WORKER) ===
-  const [photoData, setPhotoData] = useState<{
-    positions: PhotoPosition[];
-    urls: string[];
-    count: number;
-  }>({ positions: [], urls: [], count: 0 });
-
-  useEffect(() => {
-    const aspectRatio = viewport.width / viewport.height;
-
-    // Get available source URLs (unique set)
-    // Get available source URLs (unique set)
-    // OPTIMIZED: Apply Cloudinary transformations if applicable
-    const sourceUrls = (photos.length > 0
-      ? photos.map((p) => p.url)
-      : ASSET_CONFIG.memories.map((m) => m.image)
-    ).map(url => getOptimizedCloudinaryUrl(url, 512)); // Optimize to 512px width
-
-    let cancelled = false;
-    // Instantiate Worker
-    const worker = new PhotoWorker();
-
-    worker.onmessage = (e) => {
-      if (cancelled) return;
-
-      const { success, positions, error } = e.data;
-
-      if (success && Array.isArray(positions)) {
-        setPhotoData({
-          positions: positions,
-          urls: sourceUrls,
-          count: positions.length
-        });
-      } else {
-        console.warn('[PhotoWorker] Generation failed:', error);
-        // Fallback or empty state could be handled here
-      }
-      worker.terminate();
-    };
-
-    worker.onerror = (err) => {
-      console.warn('[PhotoWorker] Error:', err);
-      worker.terminate();
-    };
-    // Use standardized responsive detection for photo count
-    // No longer using PHOTO_WALL_CONFIG.count directly, preferring reactive store value
-    const currentPhotoCount = photoCount;
-
-    worker.postMessage({
-      count: currentPhotoCount,
-      aspectRatio,
-      sourceUrls
+    useFrame(() => {
+        const m = meshRef.current;
+        if (!m) return;
+        const { landingPhase, isExploded } = useStore.getState();
+        const p = treeMotion.progress;
+        const active = (landingPhase === 'morphing' || landingPhase === 'tree') && !isExploded;
+        const scale = active ? THREE.MathUtils.clamp(1 - p * 1.4, 0, 1) : 0;
+        m.visible = scale > 0.02;
+        if (m.visible) m.scale.setScalar(scale);
     });
 
-    return () => {
-      cancelled = true;
-      worker.terminate();
-    };
-  }, [photos, viewport.width, viewport.height, photoCount]);
+    return (
+        <mesh ref={meshRef} geometry={geometry} visible={false} raycast={() => null}>
+            <meshBasicMaterial vertexColors side={THREE.DoubleSide} depthWrite />
+        </mesh>
+    );
+};
 
-  // Deprecated synchronous logic
-  /* 
-  const photoData = useMemo(() => { ... } 
-  */
+// 调色板槽位：0 base, 1 light, 2 deep, 3 warmGold, 4 cream
+const computeEntityData = (particleCount: number) => {
+    const cfg = PARTICLE_CONFIG;
+    const count = Math.max(1000, Math.floor(particleCount * cfg.ratios.entity));
+    const positions = new Float32Array(count * 3);
+    const positionEnd = new Float32Array(count * 3);
+    const controlPoints = new Float32Array(count * 3);
+    const colors = new Float32Array(count * 3);
+    const sizes = new Float32Array(count);
+    const randoms = new Float32Array(count);
+    const branchAngles = new Float32Array(count);
+    const photoFlags = new Float32Array(count);
+    const erosion = new Float32Array(count);
+    const slots = new Uint8Array(count);
 
-  // === PRELOAD TEXTURES ===
-  useEffect(() => {
-    // Compute key from URL list (sorted unique URLs joined)
-    const uniqueUrls = [...new Set(photoData.urls)].sort();
-    const currentKey = uniqueUrls.join("|");
+    const rand = mulberry32(20261225);
+    const { minScale, maxScale, tipBoost } = cfg.rendering.entity;
+    const treeBottom = cfg.treeBottomY;
+    const treeHeight = cfg.treeHeight;
 
-    // Skip if this exact batch was already preloaded
-    if (preloadStartedRef.current === currentKey) return;
+    for (let i = 0; i < count; i++) {
+        const t = Math.pow(rand(), 1.65);
+        const y = treeBottom + t * treeHeight;
+        const coneR = getTreeRadius(t) + Math.sin(y * 2.5) * 0.15;
+        const branchAngle = rand() * Math.PI * 2;
+        const isSurface = rand() > 0.25;
+        const distFromTrunk = isSurface ? 0.95 + rand() * 0.05 : Math.pow(rand(), 0.5);
+        const droop = distFromTrunk * distFromTrunk;
+        const r = distFromTrunk * coneR;
 
-    // Update ref with current batch key before preloading
-    preloadStartedRef.current = currentKey;
+        const x = Math.cos(branchAngle) * r + (rand() - 0.5) * 0.1;
+        const z = Math.sin(branchAngle) * r + (rand() - 0.5) * 0.1;
+        const finalY = y - droop + (rand() - 0.5) * 0.24;
 
-    // OPTIMIZED: Delay material pool initialization to avoid competing with tree morphing animation
-    // Use requestIdleCallback if available, otherwise setTimeout with delay
-    const initMaterialPools = () => {
-      try {
-        // Use standardized responsive detection for pool size
-        const poolSize = photoCount + 20;
+        positions[i * 3] = x;
+        positions[i * 3 + 1] = finalY;
+        positions[i * 3 + 2] = z;
 
-        // Pre-warm photo materials
-        initPhotoMaterialPool(masterPhotoMaterial, poolSize);
-        if (PARTICLE_CONFIG.performance.enableDebugLogs) console.log(`[MaterialPool] Initialized with ${poolSize} pre-warmed instances`);
+        erosion[i] = calculateErosionFactor(finalY);
+        randoms[i] = rand();
+        branchAngles[i] = branchAngle;
+        photoFlags[i] = 0;
 
-        // Pre-warm frame materials
-        const masterFrameMat = new THREE.MeshStandardMaterial({
-          color: '#ffffff',
-          roughness: 0.4,
-          metalness: 0.1,
-          emissive: new THREE.Color(0xfffee0),
-          emissiveIntensity: 0,
-          side: THREE.FrontSide,
-          transparent: true,
-          opacity: 0,
-          depthWrite: true,
-        });
-        masterFrameMatRef.current = masterFrameMat;
-        initFrameMaterialPool(masterFrameMat, poolSize);
-        if (PARTICLE_CONFIG.performance.enableDebugLogs) console.log(`[FrameMaterialPool] Initialized with ${poolSize} pre-warmed instances`);
-
-        // NEW: Mark as initialized
-        setPoolsInitialized(true);
-      } catch (e) {
-        console.warn('[MaterialPool] Initialization failed:', e);
-      }
-    };
-
-    // NEW: Use requestIdleCallback for non-blocking initialization
-    if (typeof requestIdleCallback !== 'undefined') {
-      const idleCallbackId = requestIdleCallback(initMaterialPools, { timeout: 2000 });
-
-      // Cleanup callback on unmount
-      initCleanupRef.current = () => {
-        cancelIdleCallback(idleCallbackId);
-      };
-    } else {
-      // Fallback: Delay initialization by 300ms to let tree animation start smoothly
-      const timerId = setTimeout(initMaterialPools, 300);
-
-      // Cleanup timer on unmount
-      initCleanupRef.current = () => {
-        clearTimeout(timerId);
-      };
+        const isInner = distFromTrunk < 0.34;
+        const roll = rand();
+        if (isInner) {
+            slots[i] = roll < 0.78 ? 2 : 0;
+            sizes[i] = minScale + rand() * (maxScale - minScale);
+        } else {
+            // 约 94% 松绿主色与深松绿，5.5% 暖金灯点、2% 浅金光点点缀枝头
+            slots[i] = roll < 0.035 ? 3 : roll < 0.055 ? 4 : roll < 0.53 ? 0 : 1;
+            const tipScale = isSurface ? 1.12 : 0.92;
+            sizes[i] = (minScale + rand() * (maxScale - minScale) + (isSurface ? tipBoost * 0.4 : 0)) * tipScale;
+            if (slots[i] === 3) sizes[i] *= 1.35;
+        }
     }
 
-    // Preload in batches
-    preloadTextures(uniqueUrls, 5, (loaded, total) => {
-      if (loaded === total) {
-        setTexturesLoaded(true);
-      }
-    }).catch((err) => {
-      console.warn("Texture preload error:", err);
-      setTexturesLoaded(true);
-    });
+    const geometry = new THREE.BufferGeometry();
+    geometry.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+    geometry.setAttribute('positionStart', new THREE.BufferAttribute(positions, 3));
+    geometry.setAttribute('positionEnd', new THREE.BufferAttribute(positionEnd, 3));
+    geometry.setAttribute('controlPoint', new THREE.BufferAttribute(controlPoints, 3));
+    geometry.setAttribute('aColor', new THREE.BufferAttribute(colors, 3));
+    geometry.setAttribute('aScale', new THREE.BufferAttribute(sizes, 1));
+    geometry.setAttribute('aRandom', new THREE.BufferAttribute(randoms, 1));
+    geometry.setAttribute('aBranchAngle', new THREE.BufferAttribute(branchAngles, 1));
+    geometry.setAttribute('aIsPhotoParticle', new THREE.BufferAttribute(photoFlags, 1));
+    geometry.setAttribute('aErosionFactor', new THREE.BufferAttribute(erosion, 1));
+    geometry.boundingSphere = new THREE.Sphere(new THREE.Vector3(0, 2, 0), 40);
 
-    // Cleanup: Dispose material pools on unmount
-    return () => {
-      // NEW: Clear scheduled initialization
-      if (initCleanupRef.current) {
-        initCleanupRef.current();
-        initCleanupRef.current = null;
-      }
+    return { geometry, slots, count };
+};
 
-      try {
-        disposePhotoMaterialPool(true, true); // NEW: silent=true
-        if (PARTICLE_CONFIG.performance.enableDebugLogs) console.log('[MaterialPool] Disposed');
-      } catch (e) {
-        console.warn('[MaterialPool] Disposal failed:', e);
-      }
+const computeBaseData = (particleCount: number) => {
+    const cfg = PARTICLE_CONFIG.treeBase;
+    const count = Math.max(300, Math.floor(particleCount * PARTICLE_CONFIG.ratios.treeBase));
+    const positions = new Float32Array(count * 3);
+    const positionEnd = new Float32Array(count * 3);
+    const controlPoints = new Float32Array(count * 3);
+    const colors = new Float32Array(count * 3);
+    const sizes = new Float32Array(count);
+    const randoms = new Float32Array(count);
+    const branchAngles = new Float32Array(count);
+    const photoFlags = new Float32Array(count);
+    const erosion = new Float32Array(count);
+    const slots = new Uint8Array(count);
 
-      try {
-        // User manually reverted this function to 1 argument
-        disposeFrameMaterialPool(true);
-        if (PARTICLE_CONFIG.performance.enableDebugLogs) console.log('[FrameMaterialPool] Disposed');
-      } catch (e) {
-        console.warn('[FrameMaterialPool] Disposal failed:', e);
-      }
+    const rand = mulberry32(777);
+    for (let i = 0; i < count; i++) {
+        const angle = rand() * Math.PI * 2;
+        const ratio = Math.pow(rand(), cfg.densityFalloff);
+        const radius = cfg.innerRadius + ratio * (cfg.outerRadius - cfg.innerRadius);
+        const x = Math.cos(angle) * radius;
+        const z = Math.sin(angle) * radius;
+        const y = cfg.centerY + (rand() - 0.5) * cfg.heightSpread;
+        positions[i * 3] = x;
+        positions[i * 3 + 1] = y;
+        positions[i * 3 + 2] = z;
+        erosion[i] = calculateErosionFactor(y);
+        randoms[i] = rand();
+        branchAngles[i] = angle;
+        sizes[i] = (0.35 + rand() * 0.35) * (1 - ratio * 0.45);
+        slots[i] = rand() < 0.08 ? 3 : rand() < 0.5 ? 0 : 1;
+    }
 
-      // Dispose master frame material separately to prevent memory leak
-      if (masterFrameMatRef.current) {
-        masterFrameMatRef.current.dispose();
-        masterFrameMatRef.current = null;
-        if (PARTICLE_CONFIG.performance.enableDebugLogs) console.log('[FrameMaterialPool] Master material disposed');
-      }
+    const geometry = new THREE.BufferGeometry();
+    geometry.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+    geometry.setAttribute('positionStart', new THREE.BufferAttribute(positions, 3));
+    geometry.setAttribute('positionEnd', new THREE.BufferAttribute(positionEnd, 3));
+    geometry.setAttribute('controlPoint', new THREE.BufferAttribute(controlPoints, 3));
+    geometry.setAttribute('aColor', new THREE.BufferAttribute(colors, 3));
+    geometry.setAttribute('aScale', new THREE.BufferAttribute(sizes, 1));
+    geometry.setAttribute('aRandom', new THREE.BufferAttribute(randoms, 1));
+    geometry.setAttribute('aBranchAngle', new THREE.BufferAttribute(branchAngles, 1));
+    geometry.setAttribute('aIsPhotoParticle', new THREE.BufferAttribute(photoFlags, 1));
+    geometry.setAttribute('aErosionFactor', new THREE.BufferAttribute(erosion, 1));
+    geometry.boundingSphere = new THREE.Sphere(new THREE.Vector3(0, -6, 0), 25);
 
-      // Reset readiness flags
-      setPoolsInitialized(false);
-      setTexturesLoaded(false);
-    };
-  }, [photoData.urls, photoCount]);
+    return { geometry, slots };
+};
 
-  // === DYNAMIC COLOR VARIANTS ===
-  // Generates color variants (base, light, deep, dark) from the selected tree color
-  // This is a color selection feature.
-  const colorVariants = useMemo(() => {
-    const base = new THREE.Color(treeColor);
+const applyPalette = (geo: THREE.BufferGeometry, slots: Uint8Array, hex: string) => {
+    const base = new THREE.Color(hex);
     const hsl = { h: 0, s: 0, l: 0 };
     base.getHSL(hsl);
+    const mid = new THREE.Color().setHSL(hsl.h, Math.min(1, hsl.s * 1.05), Math.max(0.12, hsl.l * 0.84));
+    const deep = new THREE.Color().setHSL(hsl.h, Math.min(1, hsl.s * 1.05), Math.max(0.06, hsl.l * 0.5));
+    const goldGlint = new THREE.Color('#FFD27A');
+    const palette = [base, mid, deep, COLOR_CONFIG.static.warmGold, goldGlint];
 
-    return {
-      base: base,
-      light: new THREE.Color().setHSL(
-        hsl.h,
-        hsl.s * 0.8,
-        Math.min(hsl.l + 0.2, 0.95),
-      ),
-      deep: new THREE.Color().setHSL(
-        hsl.h,
-        hsl.s * 1.2,
-        Math.max(hsl.l - 0.15, 0.2),
-      ),
-      dark: new THREE.Color().setHSL(hsl.h, hsl.s, Math.max(hsl.l - 0.3, 0.1)),
-    };
-  }, [treeColor]);
-
-  // === ENTITY LAYER (50% - Normal Blending) ===
-  // Extended with photo particle marking for morph effect
-  const entityLayerData = useMemo(() => {
-    // Calculate count based on total particle budget
-    const count = Math.floor(
-      Math.max(
-        particleCount * PARTICLE_CONFIG.ratios.entity,
-        PARTICLE_CONFIG.minCounts.entity * 0.7,
-      ),
-    );
-
-    // Standard position (used for initial render)
-    const pos = new Float32Array(count * 3);
-    // Start positions for Bezier (tree shape)
-    const positionStart = new Float32Array(count * 3);
-    // End positions for Bezier (exploded)
-    const positionEnd = new Float32Array(count * 3);
-    // Control points for Bezier curve
-    const controlPoints = new Float32Array(count * 3);
-    // Particle colors
-    const col = new Float32Array(count * 3);
-    // Particle scales
-    const siz = new Float32Array(count);
-    // Random seeds
-    const random = new Float32Array(count);
-    // Branch angles
-    const branchAngles = new Float32Array(count);
-    // Photo particle flag (1.0 = photo, 0.0 = regular)
-    const isPhotoParticle = new Float32Array(count);
-    const erosionFactors = new Float32Array(count);
-
-    const treeHeight = PARTICLE_CONFIG.treeHeight;
-
-    for (let i = 0; i < count; i++) {
-      // Vertical distribution - bias towards bottom to match cone volume
-      // Power > 1.0 pushes values towards 0 (bottom)
-      const t = Math.pow(Math.random(), 1.8);
-      const y = PARTICLE_CONFIG.treeBottomY + t * treeHeight;
-
-      // Tiered tree radius
-      const baseRadius = getTreeRadius(t);
-      const layerNoise = Math.sin(y * 2.5) * 0.15;
-      const coneR = baseRadius + layerNoise;
-
-      // Branch structure
-      const branchAngle = Math.random() * Math.PI * 2;
-
-      // Silhouette Optimization: Enforce a surface layer
-      // 75% of particles are forced to the edge (0.95-1.0) to define the shape
-      // The rest fill the volume with a bias towards the outside
-      const isSurface = Math.random() > 0.25;
-      let distFromTrunk;
-
-      if (isSurface) {
-        distFromTrunk = 0.95 + Math.random() * 0.05;
-      } else {
-        distFromTrunk = Math.pow(Math.random(), 0.5);
-      }
-
-      // Natural droop at tips
-      const droop = distFromTrunk * distFromTrunk * 1.0;
-
-      // Position with reduced flocking noise for sharper edges
-      const r = distFromTrunk * coneR;
-      const flockNoise = (Math.random() - 0.5) * 0.1; // Reduced from 0.25
-      const x = Math.cos(branchAngle) * r + flockNoise;
-      const z = Math.sin(branchAngle) * r + flockNoise;
-      const finalY = y - droop + (Math.random() - 0.5) * 0.3;
-
-      // Store start position (tree shape)
-      const startPos: [number, number, number] = [x, finalY, z];
-      positionStart[i * 3] = x;
-      positionStart[i * 3 + 1] = finalY;
-      positionStart[i * 3 + 2] = z;
-
-      // Calculate Erosion Factor (Pre-computed from Shader)
-      // Uses finalY (with sag/droop) to match the actual rendered particle position
-      erosionFactors[i] = calculateErosionFactor(finalY);
-
-      // Initial position is the same as start
-      pos[i * 3] = x;
-      pos[i * 3 + 1] = finalY;
-      pos[i * 3 + 2] = z;
-
-      // Calculate end position (exploded)
-      const endPos = getExplosionTarget(config.explosionRadius);
-      positionEnd[i * 3] = endPos[0];
-      positionEnd[i * 3 + 1] = endPos[1];
-      positionEnd[i * 3 + 2] = endPos[2];
-
-      // Calculate control point for Bezier curve
-      const individualForce = 5.0 + Math.random() * 10.0;
-      const ctrlPt = calculateControlPoint(startPos, endPos, individualForce);
-      controlPoints[i * 3] = ctrlPt[0];
-      controlPoints[i * 3 + 1] = ctrlPt[1];
-      controlPoints[i * 3 + 2] = ctrlPt[2];
-
-      // Store random and branch angle
-      random[i] = Math.random();
-      branchAngles[i] = branchAngle;
-
-      // Color based on position
-      const isTip = distFromTrunk > 0.75;
-      const isInner = distFromTrunk < 0.25;
-      const heightFactor = t;
-
-      let c: THREE.Color;
-      // TREE-04: Enhanced color mixing with Warm Gold and Deep Red accents
-      const colorRoll = Math.random();
-      if (isTip) {
-        // Tips: mostly cream/light, with 8% warm gold accent
-        if (colorRoll < 0.08) {
-          c = COLOR_CONFIG.static.warmGold;
-        } else if (colorRoll < 0.48) {
-          c = COLOR_CONFIG.static.cream;
-        } else {
-          c = colorVariants.light;
-        }
-      } else if (isInner) {
-        // Inner: mostly deep, with 5% deep red accent
-        if (colorRoll < 0.05) {
-          c = COLOR_CONFIG.static.deepRed;
-        } else {
-          c = colorVariants.deep;
-        }
-      } else {
-        // Middle: base gradient with 3% warm gold and 2% deep red
-        if (colorRoll < 0.03) {
-          c = COLOR_CONFIG.static.warmGold;
-        } else if (colorRoll < 0.05) {
-          c = COLOR_CONFIG.static.deepRed;
-        } else {
-          c = colorVariants.base
-            .clone()
-            .lerp(colorVariants.light, heightFactor * 0.5);
-        }
-      }
-
-      col[i * 3] = c.r;
-      col[i * 3 + 1] = c.g;
-      col[i * 3 + 2] = c.b;
-
-      // Size with tip enhancement
-      // Size with tip enhancement using config
-      const { minScale, maxScale, tipBoost } = PARTICLE_CONFIG.rendering.entity;
-      siz[i] = minScale + Math.random() * (maxScale - minScale) + (isTip ? tipBoost : 0);
-
-      // Initialize as non-photo particle
-      isPhotoParticle[i] = 0.0;
+    const attr = geo.getAttribute('aColor') as THREE.BufferAttribute;
+    const arr = attr.array as Float32Array;
+    for (let i = 0; i < slots.length; i++) {
+        const c = palette[slots[i]];
+        arr[i * 3] = c.r;
+        arr[i * 3 + 1] = c.g;
+        arr[i * 3 + 2] = c.b;
     }
+    attr.needsUpdate = true;
+};
 
-    return {
-      positions: pos,
-      positionStart,
-      positionEnd,
-      controlPoints,
-      colors: col,
-      sizes: siz,
-      random,
-      branchAngles,
-      isPhotoParticle,
-      erosionFactors,
-      count,
-    };
-  }, [particleCount, config.explosionRadius, colorVariants, PARTICLE_CONFIG]);
-
-
-
-  // === ORNAMENTS - Special ornaments with distribution algorithm ===
-  // === ORNAMENTS - Special ornaments with distribution algorithm ===
-  const ornamentData = useMemo(() => {
-    // No particle-based ornaments anymore, only images
-    const count = 0;
-
-    // Empty arrays for particle system (since we removed particle rendering for ornaments)
-    const pos = new Float32Array(0);
-    const positionStart = new Float32Array(0);
-    const positionEnd = new Float32Array(0);
-    const controlPoints = new Float32Array(0);
-    const col = new Float32Array(0);
-    const siz = new Float32Array(0);
-    const random = new Float32Array(0);
-    const branchAngles = new Float32Array(0);
-    const isPhotoParticle = new Float32Array(0);
-    const erosionFactors = new Float32Array(0);
-
-    const treeHeight = PARTICLE_CONFIG.treeHeight;
-    const treeBottom = PARTICLE_CONFIG.treeBottomY;
-
-    // Image ornaments list
-    const imageItems: Array<{
-      type: OrnamentType;
-      position: [number, number, number];
-      scale: number;
-      rotation: number;
-      erosionFactor: number;
-    }> = [];
-
-    // Helper to check distance
-    const isTooClose = (
-      pos: { x: number, y: number, z: number },
-      type: OrnamentType,
-      existing: typeof imageItems,
-      minDistSame: number = 3.5,
-      minDistDiff: number = 2.0
-    ) => {
-      for (const item of existing) {
-        const dx = pos.x - item.position[0];
-        const dy = pos.y - item.position[1];
-        const dz = pos.z - item.position[2];
-        const distSq = dx * dx + dy * dy + dz * dz;
-
-        const limit = item.type === type ? minDistSame : minDistDiff;
-        if (distSq < limit * limit) return true;
-      }
-      return false;
-    };
-
-    let attempts = 0;
-    // Use standardized responsive detection for ornament count
-    const maxItems = getResponsiveValue(PARTICLE_CONFIG.rendering.ornament.count);
-    const baseScale = PARTICLE_CONFIG.rendering.ornament.scale;
-    let placedCount = 0;
-
-    while (placedCount < maxItems && attempts < 500) {
-      attempts++;
-      const t = 0.1 + Math.random() * 0.85; // Avoid very top and bottom
-      const y = treeBottom + t * treeHeight;
-      const heightRatio = t;
-
-      const angle = Math.random() * Math.PI * 2;
-      const type = assignOrnamentType(heightRatio);
-
-      // Strict surface placement
-      const surfaceR = getTreeRadius(heightRatio);
-      // Place EXACTLY on surface, pushed out slightly to avoid clipping
-      const r = surfaceR + 0.2;
-
-      const cx = Math.cos(angle) * r;
-      const cz = Math.sin(angle) * r;
-
-      // Check distance
-      if (isTooClose(
-        { x: cx, y, z: cz },
-        type,
-        imageItems,
-        2.5, // Min dist specific
-        1.5  // Min dist generic
-      )) {
-        continue;
-      }
-
-      // If image ornament, add to image list
-      if (ORNAMENT_IMAGE_MAP[type]) {
-        const sizeCoef = SIZE_COEFFICIENTS[type];
-        imageItems.push({
-          type: type,
-          position: [cx, y, cz],
-          scale: (0.3 + Math.random() * 0.2) * sizeCoef * baseScale,
-          rotation: -angle,
-          erosionFactor: calculateErosionFactor(y)
-        });
-        placedCount++;
-      }
-    }
-
-    return {
-      positions: pos,
-      positionStart,
-      positionEnd,
-      controlPoints,
-      colors: col,
-      sizes: siz,
-      random,
-      branchAngles,
-      isPhotoParticle,
-      erosionFactors,
-
-      count: 0, // Particle count is 0
-      imageItems, // Return image items
-    };
-  }, [particleCount, config.explosionRadius, colorVariants, PARTICLE_CONFIG]);
-
-  // === GIFT BOX CONFIG ===
-  const gifts = useMemo(() => [
-    {
-      r: 3.2,
-      ang: 0.6,
-      w: 2.2,
-      h: 2.0,
-      c: colorVariants.base,
-      rib: COLOR_CONFIG.static.white,
-    },
-    {
-      r: 2.3,
-      ang: 1.2,
-      w: 1.8,
-      h: 1.6,
-      c: COLOR_CONFIG.static.silver,
-      rib: colorVariants.dark,
-    },
-    {
-      r: 2.1,
-      ang: 2.5,
-      w: 2.5,
-      h: 1.8,
-      c: colorVariants.dark,
-      rib: COLOR_CONFIG.static.gold,
-    },
-    {
-      r: 2.4,
-      ang: 3.8,
-      w: 1.6,
-      h: 2.2,
-      c: COLOR_CONFIG.static.white,
-      rib: COLOR_CONFIG.static.ukRed,
-    },
-    {
-      r: 2.2,
-      ang: 5.0,
-      w: 2.0,
-      h: 1.5,
-      c: COLOR_CONFIG.static.cream,
-      rib: COLOR_CONFIG.static.silver,
-    },
-    {
-      r: 3.2,
-      ang: 0.6,
-      w: 1.4,
-      h: 1.2,
-      c: colorVariants.light,
-      rib: COLOR_CONFIG.static.silver,
-    },
-    {
-      r: 3.5,
-      ang: 2.0,
-      w: 1.6,
-      h: 1.4,
-      c: COLOR_CONFIG.static.white,
-      rib: colorVariants.base,
-    },
-    {
-      r: 3.3,
-      ang: 3.5,
-      w: 1.3,
-      h: 1.1,
-      c: COLOR_CONFIG.static.silver,
-      rib: COLOR_CONFIG.static.gold,
-    },
-    {
-      r: 3.6,
-      ang: 4.8,
-      w: 1.5,
-      h: 1.3,
-      c: colorVariants.dark,
-      rib: COLOR_CONFIG.static.white,
-    },
-    {
-      r: 3.8,
-      ang: 5.8,
-      w: 1.2,
-      h: 1.0,
-      c: COLOR_CONFIG.static.ukBlue,
-      rib: COLOR_CONFIG.static.white,
-    },
-  ], [colorVariants]);
-
-  // === GIFT BOXES (Photo Source) ===
-  const giftData = useMemo(() => {
-    // Select particles to be photos - BUT DO NOT MARK THEM AS PHOTOS in the shader
-    // We want the box to remain INTACT until the photos are printed.
-    // Instead, we just capture the spawn positions for the PolaroidPhoto components.
-
-    // We want to distribute photos evenly across the gifts
-    const photosPerGift = Math.ceil(photoData.count / gifts.length);
-    const giftCenters: { center: [number, number, number]; angle: number }[] =
-      [];
-
-    // Calculate centers for all gifts
-    gifts.forEach((gift) => {
-      const cx = Math.cos(gift.ang) * gift.r;
-      const cz = Math.sin(gift.ang) * gift.r;
-      const cy = PARTICLE_CONFIG.treeBase.centerY + gift.h * 0.3;
-      // Spawn point is at the top of the box
-      giftCenters.push({ center: [cx, cy + gift.h / 2, cz], angle: gift.ang });
-    });
-
-    // Store start positions of particles chosen to be photos
-    const photoParticleStartPositions: [number, number, number][] = [];
-
-    // Assign each photo to a gift box in round-robin fashion
-    for (let i = 0; i < photoData.count; i++) {
-      const giftIndex = i % giftCenters.length;
-      const spawnPoint = giftCenters[giftIndex].center;
-
-      photoParticleStartPositions.push([
-        spawnPoint[0],
-        spawnPoint[1],
-        spawnPoint[2],
-      ]);
-    }
-
-    return {
-      positions: new Float32Array(0),
-      positionStart: new Float32Array(0),
-      positionEnd: new Float32Array(0),
-      controlPoints: new Float32Array(0),
-      colors: new Float32Array(0),
-      sizes: new Float32Array(0),
-      random: new Float32Array(0),
-      branchAngles: new Float32Array(0),
-      isPhotoParticle: new Float32Array(0), // All zeros, keeping boxes solid
-      photoParticleStartPositions,
-      count: 0,
-    };
-  }, [
-    particleCount,
-    config.explosionRadius,
-    colorVariants,
-    PARTICLE_CONFIG,
-    photoData,
-    giftGeometries,
-  ]);
-
-  // === TREE BASE LAYER (Ground ring to fix floating tree) ===
-  const treeBaseData = useMemo(() => {
-    if (!PARTICLE_CONFIG.treeBase.enabled) {
-      return {
-        positions: new Float32Array(0),
-        positionStart: new Float32Array(0),
-        positionEnd: new Float32Array(0),
-        controlPoints: new Float32Array(0),
-        colors: new Float32Array(0),
-        sizes: new Float32Array(0),
-        random: new Float32Array(0),
-        branchAngles: new Float32Array(0),
-        isPhotoParticle: new Float32Array(0),
-        erosionFactors: new Float32Array(0),
-        count: 0,
-      };
-    }
-
-    const baseConfig = PARTICLE_CONFIG.treeBase;
-    const count = Math.floor(particleCount * PARTICLE_CONFIG.ratios.treeBase);
-
-    const pos = new Float32Array(count * 3);
-    const positionStart = new Float32Array(count * 3);
-    const positionEnd = new Float32Array(count * 3);
-    const controlPoints = new Float32Array(count * 3);
-    const col = new Float32Array(count * 3);
-    const siz = new Float32Array(count);
-    const random = new Float32Array(count);
-    const branchAngles = new Float32Array(count);
-    const isPhotoParticle = new Float32Array(count);
-    const erosionFactors = new Float32Array(count);
-
-    for (let i = 0; i < count; i++) {
-      // Angle distribution - full circle
-      const angle = Math.random() * Math.PI * 2;
-
-      // Radial distribution with density falloff towards edges
-      const radiusRatio = Math.pow(Math.random(), baseConfig.densityFalloff);
-      const radius = baseConfig.innerRadius + radiusRatio * (baseConfig.outerRadius - baseConfig.innerRadius);
-
-      // Position
-      const x = Math.cos(angle) * radius;
-      const z = Math.sin(angle) * radius;
-      const y = baseConfig.centerY + (Math.random() - 0.5) * baseConfig.heightSpread;
-
-      const startPos: [number, number, number] = [x, y, z];
-      pos[i * 3] = x;
-      pos[i * 3 + 1] = y;
-      pos[i * 3 + 2] = z;
-
-      positionStart[i * 3] = x;
-      positionStart[i * 3 + 1] = y;
-      positionStart[i * 3 + 2] = z;
-
-      // Explosion target
-      const endPos = getExplosionTarget(config.explosionRadius);
-      positionEnd[i * 3] = endPos[0];
-      positionEnd[i * 3 + 1] = endPos[1];
-      positionEnd[i * 3 + 2] = endPos[2];
-
-      // Control point for Bezier curve
-      const individualForceBase = 3.0 + Math.random() * 7.0; // Base particles move less
-      const ctrlPt = calculateControlPoint(startPos, endPos, individualForceBase);
-      controlPoints[i * 3] = ctrlPt[0];
-      controlPoints[i * 3 + 1] = ctrlPt[1];
-      controlPoints[i * 3 + 2] = ctrlPt[2];
-
-      random[i] = Math.random();
-      branchAngles[i] = angle;
-
-      // Calculate erosion factor based on Y position
-      erosionFactors[i] = calculateErosionFactor(y);
-
-      // Color: snow/frost-like colors for base, mixing with tree colors
-      const colorChoice = Math.random();
-      let c: THREE.Color;
-      if (colorChoice < 0.4) {
-        // White/Silver - snow effect
-        c = COLOR_CONFIG.static.white;
-      } else if (colorChoice < 0.6) {
-        c = COLOR_CONFIG.static.silver;
-      } else if (colorChoice < 0.75) {
-        c = COLOR_CONFIG.static.cream;
-      } else {
-        // Tree color accent to tie into the tree
-        c = colorVariants.light;
-      }
-
-      col[i * 3] = c.r;
-      col[i * 3 + 1] = c.g;
-      col[i * 3 + 2] = c.b;
-
-      // Size - smaller towards edges for fade effect
-      siz[i] = (0.3 + Math.random() * 0.3) * (1 - radiusRatio * 0.5);
-
-      isPhotoParticle[i] = 0.0;
-    }
-
-    return {
-      positions: pos,
-      positionStart,
-      positionEnd,
-      controlPoints,
-      colors: col,
-      sizes: siz,
-      random,
-      branchAngles,
-      isPhotoParticle,
-      erosionFactors,
-      count,
-    };
-  }, [particleCount, config.explosionRadius, colorVariants, PARTICLE_CONFIG]);
-
-  // === SHADER MATERIAL CREATION ===
-  // === MATERIALS INITIALIZATION ===
-  const [materialsReady, setMaterialsReady] = useState(false);
-
-  useEffect(() => {
-    const treeColorThree = new THREE.Color(treeColor);
-
-    // Create materials with proper base sizes matching original PointsMaterial
-    // Add error handling with fallback to ShaderMaterial if shader compilation fails
-    try {
-      // Entity layer: size from config, normal blending
-      entityMaterialRef.current = createParticleShaderMaterial(
-        treeColorThree,
-        particleTexture,
-        PARTICLE_CONFIG.rendering.entity.baseSize,
-        PARTICLE_CONFIG.rendering.entity.brightness,
-        landingPhase, // Pass current phase
-      );
-      entityMaterialRef.current.depthWrite = true;
-
-      // Ornaments: size from config, additive blending
-      // Ornament material removed (replaced by images)
-
-      // Gifts material removed
-
-      // Tree Base: size from config, additive blending (snow effect)
-      treeBaseMaterialRef.current = createParticleShaderMaterial(
-        treeColorThree,
-        null,
-        PARTICLE_CONFIG.rendering.treeBase.baseSize,
-        1.0, // Default brightness for tree base
-        landingPhase, // Pass current phase
-      );
-      treeBaseMaterialRef.current.blending = THREE.AdditiveBlending;
-
-      // Mark materials as ready to prevent white cone flash
-      setMaterialsReady(true);
-
-    } catch (error) {
-      console.error(
-        "Shader compilation failed, falling back to safe ShaderMaterial",
-        error,
-      );
-      // Fallback to proper ShaderMaterial with same uniforms to avoid runtime crashes
-      const createFallbackShaderMaterial = (
-        baseSize: number,
-        texture: THREE.Texture | null,
-        brightness: number = 1.0,
-      ): THREE.ShaderMaterial => {
-        return new THREE.ShaderMaterial({
-          vertexShader: particleVertexShader,
-          fragmentShader: particleFragmentShader,
-          uniforms: {
-            uProgress: { value: 0.0 },
-            uTime: { value: 0.0 },
-            uTreeColor: { value: treeColorThree },
-            uMap: { value: texture },
+const createTreeMaterial = (map: THREE.Texture | null, baseSize: number, brightness: number, additive: boolean) => {
+    const a = PARTICLE_CONFIG.animation;
+    const d = PARTICLE_CONFIG.dissipation;
+    return new THREE.ShaderMaterial({
+        vertexShader: particleVertexShader,
+        fragmentShader: particleFragmentShader,
+        uniforms: {
+            uProgress: { value: 1 },
+            uTime: { value: 0 },
+            uTreeColor: { value: new THREE.Color(COLOR_CONFIG.tree.default) },
             uBaseSize: { value: baseSize },
             uBrightness: { value: brightness },
-            uBreatheFreq1: { value: PARTICLE_CONFIG.animation.breatheFrequency1 },
-            uBreatheFreq2: { value: PARTICLE_CONFIG.animation.breatheFrequency2 },
-            uBreatheFreq3: { value: PARTICLE_CONFIG.animation.breatheFrequency3 },
-            uBreatheAmp1: { value: PARTICLE_CONFIG.animation.breatheAmplitude1 },
-            uBreatheAmp2: { value: PARTICLE_CONFIG.animation.breatheAmplitude2 },
-            uBreatheAmp3: { value: PARTICLE_CONFIG.animation.breatheAmplitude3 },
-            uSwayFreq: { value: PARTICLE_CONFIG.animation.swayFrequency },
-            uSwayAmp: { value: PARTICLE_CONFIG.animation.swayAmplitude },
-            uGlobalAlpha: { value: 0.0 },
-            // Dual-layer particle system uniforms
-            uDissipateOnly: { value: PARTICLE_CONFIG.dissipation.dissipateOnly ? 1.0 : 0.0 },
-            uCoreLayerRatio: { value: PARTICLE_CONFIG.dissipation.coreLayerRatio },
-            uIsEntrance: { value: landingPhase === 'morphing' ? 1.0 : 0.0 }, // CRITICAL FIX: Set correct initial value
-            // Dissipation animation uniforms (synchronized with MagicDust)
-            uProgressMultiplier: { value: PARTICLE_CONFIG.dissipation.progressMultiplier },
-            uNoiseInfluence: { value: PARTICLE_CONFIG.dissipation.noiseInfluence },
-            uHeightInfluence: { value: PARTICLE_CONFIG.dissipation.heightInfluence },
-            uUpForce: { value: PARTICLE_CONFIG.dissipation.upForce },
-            uDriftAmplitude: { value: PARTICLE_CONFIG.dissipation.driftAmplitude },
-            uGrowPeakProgress: { value: PARTICLE_CONFIG.dissipation.growPeakProgress },
-            uGrowAmount: { value: PARTICLE_CONFIG.dissipation.growAmount },
-            uShrinkAmount: { value: PARTICLE_CONFIG.dissipation.shrinkAmount },
-            uFadeStart: { value: PARTICLE_CONFIG.dissipation.fadeStart },
-            uFadeEnd: { value: PARTICLE_CONFIG.dissipation.fadeEnd },
-            uExplosionFlash: { value: 0.0 },
-            uSpeedVariation: { value: PARTICLE_CONFIG.dissipation.speedVariation },
-          },
-          transparent: true,
-          depthWrite: false,
-          blending: THREE.NormalBlending,
-          vertexColors: true,
-        });
-      };
-
-      // Create fallback materials with proper ShaderMaterial instances
-      entityMaterialRef.current = createFallbackShaderMaterial(
-        0.55,
-        particleTexture,
-        PARTICLE_CONFIG.rendering.entity.brightness,
-      );
-      entityMaterialRef.current.depthWrite = true;
-
-      // Ornament fallback material removed
-
-
-      // Gift material fallback removed
-
-      treeBaseMaterialRef.current = createFallbackShaderMaterial(
-        0.5,
-        null,
-        1.0,
-      );
-      treeBaseMaterialRef.current.blending = THREE.AdditiveBlending;
-
-      // Mark materials as ready even in fallback
-      setMaterialsReady(true);
-    }
-
-    // Cleanup
-    return () => {
-      setMaterialsReady(false);
-      setMaterialsReady(false);
-      entityMaterialRef.current?.dispose();
-      treeBaseMaterialRef.current?.dispose();
-    };
-  }, [treeColor, particleTexture]);
-
-  // === UPDATE TARGET PROGRESS & START TIME ===
-  const prevIsExplodedRef = useRef(isExploded);
-
-  useEffect(() => {
-    // Detect explosion start: transition from tree (false) to photo sea (true)
-    if (isExploded && !prevIsExplodedRef.current) {
-      if (PARTICLE_CONFIG.performance.enableDebugLogs) console.log('[TreeParticles] Starting explosion animation (morphing-out)');
-      useStore.getState().setTreeMorphState('morphing-out');
-    }
-    // Detect reset: transition from photo sea (true) back to tree (false)
-    if (!isExploded && prevIsExplodedRef.current) {
-      if (PARTICLE_CONFIG.performance.enableDebugLogs) console.log('[TreeParticles] Starting reset animation (morphing-in)');
-      useStore.getState().setTreeMorphState('morphing-in');
-    }
-
-    prevIsExplodedRef.current = isExploded;
-  }, [isExploded]);
-
-  // === UPDATE TREE PARTICLE COUNT (Optimized) ===
-  const lastUpdateParticleCountRef = useRef(-1);
-  useEffect(() => {
-    // Only update store if count changed to avoid cascading re-renders
-    const totalCount =
-      entityLayerData.count +
-      ornamentData.count +
-      giftData.count +
-      treeBaseData.count;
-
-    if (lastUpdateParticleCountRef.current !== totalCount) {
-      lastUpdateParticleCountRef.current = totalCount;
-      // PERF: Defer state update to next tick to avoid blocking current frame
-      setTimeout(() => {
-        useStore.getState().setTreeParticleCount(totalCount);
-      }, 0);
-    }
-  }, [
-    entityLayerData.count,
-    ornamentData.count,
-    giftData.count,
-    treeBaseData.count
-  ]);
-
-  // === ANIMATION FRAME ===
-  const { camera, clock } = useThree(); // Get clock directly
-
-  // Track explosion start in a ref accessible to logic
-  useEffect(() => {
-    if (isExploded) {
-      explosionStartTimeRef.current = clock.elapsedTime;
-    }
-  }, [isExploded, clock]); // Clock is stable from useThree
-
-  // NEW: Update breathing uniforms based on config toggle
-  useEffect(() => {
-    const {
-      enableBreathing,
-      breatheAmplitude1, breatheAmplitude2, breatheAmplitude3
-    } = PARTICLE_CONFIG.animation;
-
-    // If disabled, zero out amplitudes
-    const amp1 = enableBreathing ? breatheAmplitude1 : 0.0;
-    const amp2 = enableBreathing ? breatheAmplitude2 : 0.0;
-    const amp3 = enableBreathing ? breatheAmplitude3 : 0.0;
-
-
-    const materials = [
-      entityMaterialRef.current,
-      // ornament/gift materials removed
-    ];
-
-    materials.forEach(mat => {
-      if (mat && mat.uniforms) {
-        if (mat.uniforms.uBreatheAmp1) mat.uniforms.uBreatheAmp1.value = amp1;
-        if (mat.uniforms.uBreatheAmp2) mat.uniforms.uBreatheAmp2.value = amp2;
-        if (mat.uniforms.uBreatheAmp3) mat.uniforms.uBreatheAmp3.value = amp3;
-      }
+            uBreatheFreq1: { value: a.breatheFrequency1 },
+            uBreatheFreq2: { value: a.breatheFrequency2 },
+            uBreatheFreq3: { value: a.breatheFrequency3 },
+            uBreatheAmp1: { value: a.breatheAmplitude1 },
+            uBreatheAmp2: { value: a.breatheAmplitude2 },
+            uBreatheAmp3: { value: a.breatheAmplitude3 },
+            uSwayFreq: { value: a.swayFrequency },
+            uSwayAmp: { value: a.swayAmplitude },
+            uDissipateOnly: { value: d.dissipateOnly ? 1 : 0 },
+            uCoreLayerRatio: { value: d.coreLayerRatio },
+            uIsEntrance: { value: 0 },
+            uProgressMultiplier: { value: d.progressMultiplier },
+            uNoiseInfluence: { value: d.noiseInfluence },
+            uHeightInfluence: { value: d.heightInfluence },
+            uUpForce: { value: d.upForce },
+            uDriftAmplitude: { value: d.driftAmplitude },
+            uGrowPeakProgress: { value: d.growPeakProgress },
+            uGrowAmount: { value: d.growAmount },
+            uShrinkAmount: { value: d.shrinkAmount },
+            uFadeStart: { value: d.fadeStart },
+            uFadeEnd: { value: d.fadeEnd },
+            uExplosionFlash: { value: 0 },
+            uSpeedVariation: { value: d.speedVariation },
+            uMap: { value: map },
+            uGlobalAlpha: { value: 0 },
+        },
+        transparent: true,
+        depthWrite: false,
+        blending: additive ? THREE.AdditiveBlending : THREE.NormalBlending,
     });
+};
 
-    if (PARTICLE_CONFIG.performance.enableDebugLogs) {
-      console.log('[TreeParticles] Breathing Animation:', enableBreathing ? 'ENABLED' : 'DISABLED');
-    }
+// 4 类 UK 挂件的 InstancedMesh 封装
+const OrnamentInstances: React.FC<{
+    items: Array<{ type: OrnamentType; position: [number, number, number]; rotY: number; scale: number }>;
+    geometry: THREE.BufferGeometry;
+}> = ({ items, geometry }) => {
+    const urls = [
+        ORNAMENT_CONFIG.imageMap.BUS!,
+        ORNAMENT_CONFIG.imageMap.FLAG!,
+        ORNAMENT_CONFIG.imageMap.CORGI!,
+        ORNAMENT_CONFIG.imageMap.BAUBLE!,
+    ];
+    const textures = useTexture(urls) as THREE.Texture[];
+    const types: OrnamentType[] = ['BUS', 'FLAG', 'CORGI', 'BAUBLE'];
 
-  }, [
-    PARTICLE_CONFIG.animation.enableBreathing,
-    PARTICLE_CONFIG.animation.breatheAmplitude1,
-    PARTICLE_CONFIG.animation.breatheAmplitude2,
-    PARTICLE_CONFIG.animation.breatheAmplitude3
-  ]);
+    const materials = useMemo(() => {
+        return types.map((_, idx) => {
+            const tex = textures[idx];
+            tex.colorSpace = THREE.SRGBColorSpace;
+            return new THREE.MeshBasicMaterial({
+                map: tex,
+                alphaTest: 0.2,
+                transparent: false,
+                side: THREE.DoubleSide,
+                toneMapped: false,
+            });
+        });
+        // eslint-disable-next-line react-hooks/exhaustive-deps
+    }, [textures[0], textures[1], textures[2], textures[3]]);
 
-  // Track previous phase to detect transitions
-  // CRITICAL FIX: Initialize to empty to ensure first frame after mount 
-  // is always caught if it starts in a transition phase.
-  const prevPhaseRef = useRef<string>('');
+    useEffect(() => () => {
+        materials.forEach(m => m.dispose());
+    }, [materials]);
 
-  // Track animation completion to avoid re-triggering
-  const animationCompletionFlags = useRef({
-    entranceComplete: false,
-    explosionComplete: false,
-    resetComplete: false
-  });
+    const grouped = useMemo(() => {
+        return types.map((t) => items.filter(it => it.type === t));
+    }, [items]); // eslint-disable-line react-hooks/exhaustive-deps
 
-  // Frame skip counter for morphing-in optimization
-  const morphingInFrameSkipRef = useRef(0);
-
-  useFrame((state, delta) => {
-    const frameStartTime = performance.now();
-    const time = state.clock.elapsedTime;
-
-    // Group all particle materials for uniform updates
-    const materials = [
-      entityMaterialRef.current,
-      treeBaseMaterialRef.current,
+    const refs = [
+        useRef<THREE.InstancedMesh>(null),
+        useRef<THREE.InstancedMesh>(null),
+        useRef<THREE.InstancedMesh>(null),
+        useRef<THREE.InstancedMesh>(null),
     ];
 
-    // === ENTRANCE ANIMATION: Detect phase change to 'morphing' FIRST ===
-    // CRITICAL: Check phase change BEFORE frame skipping to ensure progress is set correctly
-    const isPhaseJustChanged = landingPhase === 'morphing' && prevPhaseRef.current !== 'morphing';
-    if (isPhaseJustChanged) {
-      if (PARTICLE_CONFIG.performance.enableDebugLogs) console.log('[TreeParticles] Entrance animation started (morphing phase)');
-      progressRef.current = 1.0; // Start from exploded state 
-      targetProgressRef.current = 0.0; // Target is tree form
-      animationCompletionFlags.current.entranceComplete = false;
-      morphingInFrameSkipRef.current = 0;
+    useLayoutEffect(() => {
+        const dummy = new THREE.Object3D();
+        grouped.forEach((list, idx) => {
+            const im = refs[idx].current;
+            if (!im) return;
+            list.forEach((it, k) => {
+                dummy.position.set(it.position[0], it.position[1], it.position[2]);
+                dummy.rotation.set(-0.08, it.rotY, 0.04);
+                dummy.scale.setScalar(it.scale);
+                dummy.updateMatrix();
+                im.setMatrixAt(k, dummy.matrix);
+            });
+            im.instanceMatrix.needsUpdate = true;
+        });
+    }, [grouped]); // eslint-disable-line react-hooks/exhaustive-deps
 
-      // CRITICAL FIX: Set BOTH uProgress and uIsEntrance IMMEDIATELY
-      materials.forEach((mat) => {
-        if (mat && mat instanceof THREE.ShaderMaterial && mat.uniforms) {
-          mat.uniforms.uProgress.value = progressRef.current;
-          if (mat.uniforms.uIsEntrance) {
-            mat.uniforms.uIsEntrance.value = 1.0;
-          }
-          if (mat.uniforms.uGlobalAlpha) {
-            mat.uniforms.uGlobalAlpha.value = 1.0;
-          }
-        }
-      });
-
-      // SET STATE IMMEDIATELY - remove requestAnimationFrame delay which caused desync
-      useStore.getState().setTreeMorphState('morphing-in');
-
-      prevPhaseRef.current = landingPhase;
-      // Note: We don't 'return' here anymore to allow the first frame to render normally
-    }
-    prevPhaseRef.current = landingPhase;
-
-
-    // PERFORMANCE: Optimized updates during morphing phase
-    // Removed aggressive frame skipping that caused judder. 
-    // Smooth frame updates are essential for a premium feel.
-    const isMorphingPhase = landingPhase === 'morphing';
-    const currentMorphStateEarly = useStore.getState().treeMorphState;
-    const isMorphingInState = currentMorphStateEarly === 'morphing-in' || currentMorphStateEarly === 'idle';
-    const isEarlyPhase = progressRef.current > 0.5;
-
-    morphingInFrameSkipRef.current = 0;
-
-
-
-    // === DETERMINE TARGET PROGRESS ===
-    // Only update target if NOT in entrance morphing phase (which sets its own target)
-    if (landingPhase !== 'morphing') {
-      targetProgressRef.current = isExploded ? 1.0 : 0.0;
-    }
-
-    // === SELECT DAMPING SPEED ===
-    let dampingSpeed;
-    if (landingPhase === 'morphing') {
-      // Entrance animation
-      dampingSpeed = PARTICLE_CONFIG.animation.dampingSpeedEntrance;
-    } else {
-      // Tree <-> Photo Sea transitions
-      dampingSpeed = isExploded
-        ? PARTICLE_CONFIG.animation.dampingSpeedExplosion
-        : PARTICLE_CONFIG.animation.dampingSpeedReset;
-    }
-
-    // === INTERPOLATE PROGRESS ===
-    const diff = targetProgressRef.current - progressRef.current;
-
-    // SMOOTH ANIMATION FIX: Use frame-rate independent interpolation with delta clamping
-    // CRITICAL: Clamp delta to prevent large jumps when frames are skipped or delta is unstable
-    // This ensures smooth progress even when frame rate drops or frames are skipped
-    const clampedDelta = Math.min(delta, 0.033); // Clamp to ~30fps max (33ms per frame)
-
-    // Use exponential decay for smooth easing
-    // Formula: lerpFactor = 1 - exp(-dampingSpeed * 60 * delta)
-    // This creates a smooth ease-out curve that's frame-rate independent
-    const baseLerpFactor = 1 - Math.exp(-dampingSpeed * 60 * clampedDelta);
-
-    // Additional smoothing: Apply ease-out cubic for even smoother animation
-    // This prevents sudden jumps and creates a more natural deceleration
-    const easedLerpFactor = 1 - Math.pow(1 - baseLerpFactor, 3);
-
-    // Apply interpolation with maximum change limit to prevent jumps
-    const maxChangePerFrame = 0.15; // Limit maximum change per frame to 15%
-    const rawChange = diff * Math.min(easedLerpFactor, 1.0);
-    const clampedChange = Math.max(-maxChangePerFrame, Math.min(maxChangePerFrame, rawChange));
-    progressRef.current += clampedChange;
-
-    // Clamp progress to valid range [0, 1]
-    progressRef.current = Math.max(0, Math.min(1, progressRef.current));
-
-    // === CHECK ANIMATION COMPLETION ===
-    // Use relaxed thresholds and OR logic for faster detection
-    const diffThreshold = 0.01; // More lenient than 0.005
-    const progressNearTarget = Math.abs(diff) < diffThreshold;
-    const currentMorphState = useStore.getState().treeMorphState;
-
-    // === ENTRANCE ANIMATION COMPLETION (morphing-in during entrance) ===
-    // Complete when: progress is close to 0 OR diff is very small
-    if (
-      landingPhase === 'morphing' &&
-      !animationCompletionFlags.current.entranceComplete &&
-      (progressNearTarget || progressRef.current < 0.15) // Slightly larger threshold
-    ) {
-      animationCompletionFlags.current.entranceComplete = true;
-      if (PARTICLE_CONFIG.performance.enableDebugLogs) console.log('[TreeParticles] Entrance animation complete, transitioning to tree phase');
-
-      // DEFER state updates to next idle period to avoid blocking current frame
-      const updateState = () => {
-        useStore.getState().setLandingPhase('tree');
-        useStore.getState().setTreeMorphState('idle');
-      };
-      setTimeout(updateState, 50); // Faster, guaranteed update
-    }
-
-    // === EXPLOSION ANIMATION COMPLETION (morphing-out) ===
-    // Complete when: progress is close to 1.0 OR diff is very small
-    if (
-      isExploded &&
-      currentMorphState === 'morphing-out' &&
-      !animationCompletionFlags.current.explosionComplete &&
-      (progressNearTarget || progressRef.current > 0.8)
-    ) {
-      animationCompletionFlags.current.explosionComplete = true;
-      if (PARTICLE_CONFIG.performance.enableDebugLogs) console.log('[TreeParticles] Explosion animation complete, setting to idle');
-
-      const updateState = () => {
-        useStore.getState().setTreeMorphState('idle');
-      };
-      setTimeout(updateState, 50);
-    }
-
-    // Reset explosion completion flag when starting new explosion
-    if (currentMorphState === 'morphing-out' && animationCompletionFlags.current.explosionComplete === false) {
-      // Already reset, do nothing
-    } else if (currentMorphState !== 'morphing-out' && animationCompletionFlags.current.explosionComplete === true) {
-      // Reset flag when leaving morphing-out state
-      animationCompletionFlags.current.explosionComplete = false;
-    }
-
-    // === RESET ANIMATION COMPLETION ===
-    if (
-      !isExploded &&
-      landingPhase === 'tree' &&
-      currentMorphState === 'morphing-in' &&
-      !animationCompletionFlags.current.resetComplete &&
-      (progressNearTarget || progressRef.current < 0.1)
-    ) {
-      animationCompletionFlags.current.resetComplete = true;
-      if (PARTICLE_CONFIG.performance.enableDebugLogs) console.log('[TreeParticles] Reset animation complete, setting to idle');
-
-      const updateState = () => {
-        useStore.getState().setTreeMorphState('idle');
-      };
-      setTimeout(updateState, 50);
-    }
-
-    // === MOBILE OPTIMIZATION: Throttled Photo Activation ===
-    // If it's mobile and we just started exploding, we can use this loop to 
-    // potentially signal PhotoManager to stagger its work, but PhotoManagerOptimized 
-    // already has some visibility logic. Let's ensure it's effective.
-
-    // Reset reset completion flag when starting new reset
-    if (currentMorphState === 'morphing-in' && landingPhase === 'tree' && animationCompletionFlags.current.resetComplete === false) {
-      // Already reset, do nothing
-    } else if ((currentMorphState !== 'morphing-in' || landingPhase !== 'tree') && animationCompletionFlags.current.resetComplete === true) {
-      // Reset flag when leaving morphing-in state
-      animationCompletionFlags.current.resetComplete = false;
-    }
-
-    // === UPDATE GLOBAL ALPHA (MODERN SMOOTH FADE) ===
-    const targetAlpha = visible ? 1.0 : 0.0;
-    // Fast fade in for tree entrance, slow fade for background pre-warm
-    const alphaLerpSpeed = visible ? 3.0 : 10.0;
-    const currentAlpha = entityMaterialRef.current?.uniforms.uGlobalAlpha.value || 0;
-    const newAlpha = THREE.MathUtils.lerp(currentAlpha, targetAlpha, Math.min(delta * alphaLerpSpeed, 1.0));
-
-    if (entityMaterialRef.current) entityMaterialRef.current.uniforms.uGlobalAlpha.value = newAlpha;
-    if (treeBaseMaterialRef.current) treeBaseMaterialRef.current.uniforms.uGlobalAlpha.value = newAlpha;
-
-    // Update progress in store for debug monitoring (using fine-grained updates for smooth bloom/DPR transitions)
-    const currentProgress = progressRef.current;
-    if (Math.abs(useStore.getState().treeProgress - currentProgress) > 0.001) {
-      useStore.getState().setTreeProgress(currentProgress);
-    }
-
-    // Update all shader materials with new uniform values
-    // Performance optimization: Skip non-critical updates during morphing animations
-    const isMobile = isMobileViewport(viewport.width);
-    const explosionJustStarted = isExploded && currentMorphState === 'morphing-out' && progressRef.current < 0.3;
-    // CRITICAL FIX: Also optimize during morphing-in entrance animation initial phase
-    // Don't wait for treeMorphState to be set - check landingPhase directly
-    const entranceJustStarted = landingPhase === 'morphing' && progressRef.current > 0.5;
-    const shouldSkipUpdates = (isMobile && explosionJustStarted) || entranceJustStarted;
-
-    if (!shouldSkipUpdates) {
-      materials.forEach((mat) => {
-        if (mat && mat instanceof THREE.ShaderMaterial && mat.uniforms) {
-          mat.uniforms.uProgress.value = progressRef.current;
-          mat.uniforms.uTime.value = time;
-          if (mat.uniforms.uIsEntrance) {
-            mat.uniforms.uIsEntrance.value = landingPhase === 'morphing' ? 1.0 : 0.0;
-          }
-        }
-      });
-
-      // Rotation animation for visual appeal
-      const rotSpeed = isExploded ? 0.0005 : config.rotationSpeed * 0.001;
-
-      if (entityLayerRef.current) entityLayerRef.current.rotation.y += rotSpeed;
-      if (imageOrnamentsRef.current) imageOrnamentsRef.current.rotation.y += rotSpeed;
-    } else {
-      // During peak: only update critical progress uniform
-      materials.forEach((mat) => {
-        if (mat && mat instanceof THREE.ShaderMaterial && mat.uniforms) {
-          mat.uniforms.uProgress.value = progressRef.current;
-
-          // CRITICAL FIX: Still update uTime even during skip to maintain organic movement
-          mat.uniforms.uTime.value = time;
-
-          // CRITICAL FIX: Also update uIsEntrance during entrance phase even when skipping updates
-          // This ensures core layer particles animate correctly during entrance
-          if (mat.uniforms.uIsEntrance) {
-            mat.uniforms.uIsEntrance.value = landingPhase === 'morphing' ? 1.0 : 0.0;
-          }
-
-          // Calculate explosion flash intensity
-          // Burst Peaks around progress 0.1-0.2 and fades
-          if (isExploded) {
-            const flashProgress = progressRef.current;
-            const flashIntensity = Math.max(0, 1.0 - flashProgress * 2.5); // Fast fade
-            mat.uniforms.uExplosionFlash.value = flashIntensity;
-          } else {
-            mat.uniforms.uExplosionFlash.value = 0.0;
-          }
-        }
-      });
-    }
-
-    // Ensure root position is reset
-    if (rootRef.current && rootRef.current.position.lengthSq() > 0) {
-      rootRef.current.position.set(0, 0, 0);
-    }
-  });
-
-  const treeKey = 'tree - ' + particleCount + '-' + treeColor;
-
-  // Double-tap detection: Use global timestamp for cross-component compatibility
-  // This allows double-taps where first tap lands on one component (e.g., photo)
-  // and second tap lands here to still register as double-tap for tree restoration
-
-  return (
-    <group
-      ref={rootRef}
-      visible={visible || (entityMaterialRef.current && entityMaterialRef.current.uniforms.uGlobalAlpha.value > 0.001)}
-      onClick={(e) => {
-        e.stopPropagation();
-
-        const now = Date.now();
-        const lastClick = (window as any)._lastGlobalClick || 0;
-        (window as any)._lastGlobalClick = now;
-
-        // Increased threshold for iOS compatibility (300ms touch delay + margin)
-        const isTouch = 'ontouchstart' in window || navigator.maxTouchPoints > 0;
-        const doubleTapThreshold = isTouch ? 600 : 400;
-
-        // Double-tap/Double-click detected
-        // Uses global timestamp for cross-component double-tap detection
-        if (now - lastClick < doubleTapThreshold) {
-          if (isExploded) {
-            if (PARTICLE_CONFIG.performance.enableDebugLogs) console.log('[TreeParticles] Double-tap detected - Restoring tree');
-            onParticlesClick();
-          }
-          return;
-        }
-
-        // Single click logic
-        if (!isExploded) {
-          onParticlesClick();
-        } else {
-          // NEW: In exploded state, single clicking a particle also clears previews
-          const { setHoveredPhoto, setPlayingVideoInHover, setActivePhoto } = useStore.getState();
-          setHoveredPhoto(null);
-          setPlayingVideoInHover(null);
-          setActivePhoto(null);
-        }
-      }}
-    >
-      {materialsReady && (
+    return (
         <>
-          {/* === ENTITY LAYER (Normal Blending + Depth Write) === */}
-          <points key={'entity - ' + treeKey} ref={entityLayerRef}>
-            <bufferGeometry>
-              <bufferAttribute
-                attach="attributes-position"
-                count={entityLayerData.count}
-                array={entityLayerData.positions}
-                itemSize={3}
-              />
-              <bufferAttribute
-                attach="attributes-positionStart"
-                count={entityLayerData.count}
-                array={entityLayerData.positionStart}
-                itemSize={3}
-              />
-              <bufferAttribute
-                attach="attributes-positionEnd"
-                count={entityLayerData.count}
-                array={entityLayerData.positionEnd}
-                itemSize={3}
-              />
-              <bufferAttribute
-                attach="attributes-controlPoint"
-                count={entityLayerData.count}
-                array={entityLayerData.controlPoints}
-                itemSize={3}
-              />
-              <bufferAttribute
-                attach="attributes-aColor"
-                count={entityLayerData.count}
-                array={entityLayerData.colors}
-                itemSize={3}
-              />
-              <bufferAttribute
-                attach="attributes-aScale"
-                count={entityLayerData.count}
-                array={entityLayerData.sizes}
-                itemSize={1}
-              />
-              <bufferAttribute
-                attach="attributes-aRandom"
-                count={entityLayerData.count}
-                array={entityLayerData.random}
-                itemSize={1}
-              />
-              <bufferAttribute
-                attach="attributes-aBranchAngle"
-                count={entityLayerData.count}
-                array={entityLayerData.branchAngles}
-                itemSize={1}
-              />
-              <bufferAttribute
-                attach="attributes-aIsPhotoParticle"
-                count={entityLayerData.count}
-                array={entityLayerData.isPhotoParticle}
-                itemSize={1}
-              />
-              <bufferAttribute
-                attach="attributes-aErosionFactor"
-                count={entityLayerData.count}
-                array={entityLayerData.erosionFactors}
-                itemSize={1}
-              />
-            </bufferGeometry>
-            {entityMaterialRef.current && (
-              <primitive object={entityMaterialRef.current} attach="material" />
+            {grouped.map((list, idx) =>
+                list.length > 0 ? (
+                    <instancedMesh
+                        key={types[idx]}
+                        ref={refs[idx]}
+                        args={[geometry, materials[idx], list.length]}
+                        frustumCulled={false}
+                        raycast={() => null}
+                    />
+                ) : null
             )}
-          </points>
-
-          {/* Tree Base Layer */}
-          <points ref={treeBaseRef}>
-            <bufferGeometry>
-              <bufferAttribute
-                attach="attributes-position"
-                count={treeBaseData.count}
-                array={treeBaseData.positions}
-                itemSize={3}
-              />
-              <bufferAttribute
-                attach="attributes-positionStart"
-                count={treeBaseData.count}
-                array={treeBaseData.positionStart}
-                itemSize={3}
-              />
-              <bufferAttribute
-                attach="attributes-positionEnd"
-                count={treeBaseData.count}
-                array={treeBaseData.positionEnd}
-                itemSize={3}
-              />
-              <bufferAttribute
-                attach="attributes-controlPoint"
-                count={treeBaseData.count}
-                array={treeBaseData.controlPoints}
-                itemSize={3}
-              />
-              <bufferAttribute
-                attach="attributes-aColor"
-                count={treeBaseData.count}
-                array={treeBaseData.colors}
-                itemSize={3}
-              />
-              <bufferAttribute
-                attach="attributes-aScale"
-                count={treeBaseData.count}
-                array={treeBaseData.sizes}
-                itemSize={1}
-              />
-              <bufferAttribute
-                attach="attributes-aRandom"
-                count={treeBaseData.count}
-                array={treeBaseData.random}
-                itemSize={1}
-              />
-              <bufferAttribute
-                attach="attributes-aBranchAngle"
-                count={treeBaseData.count}
-                array={treeBaseData.branchAngles}
-                itemSize={1}
-              />
-              <bufferAttribute
-                attach="attributes-aIsPhotoParticle"
-                count={treeBaseData.count}
-                array={treeBaseData.isPhotoParticle}
-                itemSize={1}
-              />
-              <bufferAttribute
-                attach="attributes-aErosionFactor"
-                count={treeBaseData.count}
-                array={treeBaseData.erosionFactors}
-                itemSize={1}
-              />
-            </bufferGeometry>
-            {treeBaseMaterialRef.current && (
-              <primitive object={treeBaseMaterialRef.current} attach="material" />
-            )}
-          </points>
-
-          {/* Gift Boxes moved to independent GiftBoxes component for earlier rendering */}
-
-          {/* Ornaments and pearls */}
-          {/* Ornaments particles removed */}
-
-          {/* Image Ornaments Group */}
-          <group ref={imageOrnamentsRef}>
-            {ornamentData.imageItems.map((item, i) => (
-              <DissolvingImage
-                key={i}
-                url={ORNAMENT_IMAGE_MAP[item.type]!}
-                position={item.position}
-                scale={item.scale}
-                rotation={[0, item.rotation + Math.PI / 2, 0]}
-                progressRef={progressRef}
-                erosionFactor={item.erosionFactor}
-              />
-            ))}
-          </group>
-
-          {/* Gift boxes */}
-          {/* Gift boxes particles removed as requested */}
         </>
-      )}
+    );
+};
 
-      {/* === POLAROID PHOTOS === */}
-      {/* Mounted always to avoid render lag on click, but hidden until needed */}
-      <group>
-        {(photoData.positions || []).map((pos, i) => {
-          // Only render if we have a matching start position from the gifts
-          if (i >= giftData.photoParticleStartPositions.length) return null;
+export const TreeParticlesComponent: React.FC<TreeParticlesProps> = ({
+    isExploded,
+    config,
+    onParticlesClick,
+    photos,
+    visible = true,
+}) => {
+    const particleCount = useStore((s) => s.particleCount);
+    const treeColor = useStore((s) => s.treeColor);
+    const storePhotoCount = useStore((s) => s.photoCount);
+    const photoCount = Math.max(1, Math.min(300, storePhotoCount || 100));
 
-          return (
-            <PolaroidPhoto
-              key={i}
-              url={photoData.urls[i % photoData.urls.length]}
-              position={[pos.x, pos.y, pos.z]}
-              rotation={pos.rotation}
-              scale={pos.scale * config.photoSize}
-              isExploded={isExploded}
-              particleStartPosition={giftData.photoParticleStartPositions[i]}
-              morphIndex={i}
-              totalPhotos={photoData.positions.length}
-              textureReady={texturesLoaded && poolsInitialized} // Updated: Depend on pool readiness
-              poolsReady={poolsInitialized} // NEW: Explicitly pass pool readiness
-              instanceId={i}
-              useExternalAnimation={true} // NEW: Enable external animation
-              onRegisterAnimation={onRegisterAnimation} // NEW: Stable callback
-            />
-          );
-        })}
-      </group>
+    const rotatingGroupRef = useRef<THREE.Group>(null);
+    const ornamentGroupRef = useRef<THREE.Group>(null);
 
-      {/* NEW: GPU Texture Warmup - Pre-upload textures to GPU during entrance animation */}
-      {/* Start during morphing phase to ensure textures are GPU-ready before user can click */}
-      {texturesLoaded && !isExploded && (landingPhase === 'morphing' || landingPhase === 'tree') && (
-        <TextureWarmup
-          textureUrls={photoData.urls}
-          onWarmupComplete={() => {
-            if (PARTICLE_CONFIG.performance.enableDebugLogs) console.log('[TreeParticles] GPU texture warmup complete');
-          }}
-          enabled={true}
-          startDelay={landingPhase === 'morphing' ? 1000 : 500} // INCREASED DELAY to avoid animation peak
-        />
-      )}
+    const particleTexture = useTexture('/textures/sparkle.png');
 
-      {/* Phase 2: PhotoManager - 根据配置切换原版/优化版 */}
-      {PARTICLE_CONFIG.performance.useOptimizedPhotoManager ? (
-        <PhotoManagerOptimized photos={photoAnimations} isExploded={isExploded} />
-      ) : (
-        <PhotoManager photos={photoAnimations} isExploded={isExploded} />
-      )}
-    </group>
-  );
+    // 预加载 12 组照片缩略图（仅发起浏览器缓存请求，不创建材质或上传 GPU）
+    useEffect(() => {
+        const urls = photos.length > 0 ? photos.map(p => p.url) : ASSET_CONFIG.memories.map(m => m.image);
+        urls.forEach(u => {
+            const img = new Image();
+            img.src = u;
+        });
+    }, [photos]);
+
+    const entityData = useMemo(() => computeEntityData(particleCount), [particleCount]);
+    const baseData = useMemo(() => computeBaseData(particleCount), [particleCount]);
+
+    const entityMat = useMemo(
+        () => createTreeMaterial(particleTexture, PARTICLE_CONFIG.rendering.entity.baseSize, PARTICLE_CONFIG.rendering.entity.brightness, false),
+        [particleTexture]
+    );
+    const baseMat = useMemo(
+        () => createTreeMaterial(particleTexture, PARTICLE_CONFIG.rendering.treeBase.baseSize, 0.9, false),
+        [particleTexture]
+    );
+
+    // 颜色变化：只改 uniform 与 aColor 数组，0 几何重建、0 材质重编译
+    useEffect(() => {
+        applyPalette(entityData.geometry, entityData.slots, treeColor);
+        entityMat.uniforms.uTreeColor.value.set(treeColor);
+        applyPalette(baseData.geometry, baseData.slots, treeColor);
+        baseMat.uniforms.uTreeColor.value.set(treeColor);
+    }, [treeColor, entityData, baseData, entityMat, baseMat]);
+
+    // 仅在本实例 geometry/material 卸载时释放
+    useEffect(() => {
+        const geoE = entityData.geometry;
+        return () => geoE.dispose();
+    }, [entityData]);
+    useEffect(() => {
+        const geoB = baseData.geometry;
+        return () => geoB.dispose();
+    }, [baseData]);
+    useEffect(() => () => { entityMat.dispose(); baseMat.dispose(); }, [entityMat, baseMat]);
+
+    // UK 挂件位置：精确匹配分支 droop 与 layerNoise，不随换色或粒子数变化重新洗牌
+    const ornamentGeometry = useMemo(() => new THREE.PlaneGeometry(1, 1), []);
+    useEffect(() => () => ornamentGeometry.dispose(), [ornamentGeometry]);
+
+    const maxOrnaments = useMemo(() => getResponsiveValue(PARTICLE_CONFIG.rendering.ornament.count), []);
+    const ornamentItems = useMemo(() => {
+        const items: Array<{ type: OrnamentType; position: [number, number, number]; rotY: number; scale: number }> = [];
+        const rand = mulberry32(2025);
+        let attempts = 0;
+        while (items.length < maxOrnaments && attempts < 1500) {
+            attempts++;
+            const t = 0.1 + rand() * 0.84;
+            const yBase = PARTICLE_CONFIG.treeBottomY + t * PARTICLE_CONFIG.treeHeight;
+            const coneR = getTreeRadius(t) + Math.sin(yBase * 2.5) * 0.15;
+            const angle = rand() * Math.PI * 2;
+            const r = coneR * 1.06 + 0.24;
+            const y = yBase - 0.86; // 补偿枝头自然下垂并挂在枝梢外沿
+            const x = Math.cos(angle) * r;
+            const z = Math.sin(angle) * r;
+
+            // 按高度分布经典 UK 元素：顶旗、中巴士与旗、下部柯基与彩球
+            let type: OrnamentType;
+            const pick = rand();
+            if (t > 0.78) type = 'FLAG';
+            else if (t > 0.5) type = pick < 0.42 ? 'FLAG' : 'BUS';
+            else type = pick < 0.34 ? 'CORGI' : 'BAUBLE';
+
+            let tooClose = false;
+            for (const it of items) {
+                const dx = it.position[0] - x, dy = it.position[1] - y, dz = it.position[2] - z;
+                if (dx * dx + dy * dy + dz * dz < 2.05) {
+                    tooClose = true;
+                    break;
+                }
+            }
+            if (tooClose) continue;
+
+            const sizeCoef = ORNAMENT_CONFIG.sizeCoefficients[type] || 1;
+            const typeBase = type === 'BAUBLE' ? 0.62 : type === 'FLAG' ? 0.86 : type === 'BUS' ? 0.92 : 0.86;
+            const baseSize = typeBase * sizeCoef * (0.92 + rand() * 0.2);
+            items.push({
+                type,
+                position: [x, y, z],
+                rotY: (Math.PI / 2 - angle) * 0.18, // 轻微外挑以正面朝镜头为主，避免侧视成细条
+                scale: baseSize,
+            });
+        }
+        return items;
+    }, [maxOrnaments]);
+
+    // 照片球位置与实例列表
+    const viewAspect = typeof window !== 'undefined' && window.innerHeight > 0 ? window.innerWidth / window.innerHeight : 1.6;
+    const photoPositions = useMemo(
+        () => generatePhotoPositions(photoCount, viewAspect),
+        [photoCount, viewAspect]
+    );
+
+    const photoItems: PhotoItem[] = useMemo(() => {
+        const source = photos.length > 0
+            ? photos.map(p => ({ id: p.id, url: p.url }))
+            : ASSET_CONFIG.memories.map(m => ({ id: m.id, url: m.image }));
+        const photoSizeScale = (config.photoSize || 1.5) / 1.5;
+
+        return photoPositions.map((pos, i) => {
+            const src = source[i % source.length];
+            const mem = ASSET_CONFIG.memories.find(m => src.url.includes(m.id));
+            return {
+                instanceId: i,
+                id: src.id || mem?.id || `photo-${i}`,
+                url: src.url,
+                videoUrl: mem?.video ?? null,
+                position: [pos.x, pos.y, pos.z] as [number, number, number],
+                rotation: pos.rotation,
+                scale: pos.scale * photoSizeScale,
+                startPosition: GIFT_SPAWN_POINTS[i % GIFT_SPAWN_POINTS.length],
+            };
+        });
+    }, [photoPositions, photos, config.photoSize]);
+
+    // 进度与阻尼状态（局部 ref，零 60Hz Zustand 写入）
+    const progressRef = useRef<number>(1);
+    const targetRef = useRef<number>(0);
+    const rotAngleRef = useRef<number>(0);
+    const alphaRef = useRef<number>(0);
+    const prevLandingRef = useRef<string>(useStore.getState().landingPhase);
+    const prevMorphDirRef = useRef<'out' | 'in' | null>(null);
+
+    useFrame((state, delta) => {
+        const dt = Math.min(delta, 0.05);
+        const time = state.clock.elapsedTime;
+        const store = useStore.getState();
+        const phase = store.landingPhase;
+        const a = PARTICLE_CONFIG.animation;
+
+        let target: number = targetRef.current;
+        let speed: number = a.dampingSpeedExplosion;
+
+        // 进入入场形变阶段：从满天星尘（progress = 1）凝聚为树
+        if (phase === 'morphing' && prevLandingRef.current !== 'morphing') {
+            progressRef.current = 1;
+            treeMotion.progress = 1;
+            prevMorphDirRef.current = 'in';
+            if (store.treeMorphState !== 'morphing-in') store.setTreeMorphState('morphing-in');
+        }
+        prevLandingRef.current = phase;
+
+        if (phase === 'text' || phase === 'input' || phase === 'entrance') {
+            progressRef.current = 1;
+            target = 1;
+            speed = a.dampingSpeedEntrance;
+            alphaRef.current = 0;
+        } else if (phase === 'morphing') {
+            target = 0;
+            speed = a.dampingSpeedEntrance;
+            alphaRef.current += (1 - alphaRef.current) * (1 - Math.exp(-3.5 * dt));
+        } else {
+            // 'tree' 阶段（以及任何异常 fallback）
+            target = store.isExploded ? 1 : 0;
+            speed = store.isExploded ? a.dampingSpeedExplosion : a.dampingSpeedReset;
+            alphaRef.current += (1 - alphaRef.current) * (1 - Math.exp(-4 * dt));
+
+            const wantDir: 'out' | 'in' = store.isExploded ? 'out' : 'in';
+            if (Math.abs(target - progressRef.current) < 0.008) {
+                progressRef.current = target;
+                if (store.treeMorphState !== 'idle') {
+                    store.setTreeMorphState('idle');
+                    store.setTreeProgress(target);
+                }
+                prevMorphDirRef.current = null;
+            } else {
+                prevMorphDirRef.current = wantDir;
+                const morphState = wantDir === 'out' ? 'morphing-out' : 'morphing-in';
+                if (store.treeMorphState !== morphState) store.setTreeMorphState(morphState);
+            }
+        }
+
+        // 指数阻尼：帧率无关的平滑收敛
+        progressRef.current += (target - progressRef.current) * (1 - Math.exp(-speed * dt));
+
+        // 到达入场终态：直接进入 'tree'，消除 50ms 延迟与额外循环
+        if (phase === 'morphing' && progressRef.current < 0.012) {
+            progressRef.current = 0;
+            alphaRef.current = 1;
+            treeMotion.progress = 0;
+            entityMat.uniforms.uProgress.value = 0;
+            baseMat.uniforms.uProgress.value = 0;
+            entityMat.uniforms.uGlobalAlpha.value = visible ? 1 : 0;
+            baseMat.uniforms.uGlobalAlpha.value = visible ? 1 : 0;
+            store.setLandingPhase('tree');
+            store.setTreeMorphState('idle');
+            store.setTreeProgress(0);
+        } else {
+            treeMotion.progress = progressRef.current;
+        }
+
+        // 树体缓慢旋转（乘 dt，帧率无关）
+        const rotSpeed = isExploded ? 0.015 : (config.rotationSpeed || 0.6) * 0.14;
+        rotAngleRef.current += dt * rotSpeed;
+        treeMotion.rotationY = rotAngleRef.current;
+        if (rotatingGroupRef.current) rotatingGroupRef.current.rotation.y = rotAngleRef.current;
+
+        // 挂件透明度/显隐：随粒子消散平滑缩小消失，不参与点击
+        if (ornamentGroupRef.current) {
+            const ornVis = (phase === 'tree' || phase === 'morphing') ? THREE.MathUtils.clamp(1 - treeMotion.progress / 0.22, 0, 1) : 0;
+            ornamentGroupRef.current.visible = ornVis > 0.02 && visible;
+            if (ornamentGroupRef.current.visible) {
+                const s = 0.4 + 0.6 * ornVis;
+                ornamentGroupRef.current.scale.setScalar(s);
+            }
+        }
+
+        // 更新材质 uniform
+        const p = treeMotion.progress;
+        for (const mat of [entityMat, baseMat]) {
+            mat.uniforms.uProgress.value = p;
+            mat.uniforms.uTime.value = time;
+            mat.uniforms.uIsEntrance.value = phase === 'morphing' ? 1 : 0;
+            const targetAlpha = visible ? alphaRef.current : 0;
+            mat.uniforms.uGlobalAlpha.value += (targetAlpha - mat.uniforms.uGlobalAlpha.value) * (1 - Math.exp(-6 * dt));
+            // 爆炸闪光仅在刚开始消散的 0.1 秒内轻微闪烁，克制不刺眼
+            mat.uniforms.uExplosionFlash.value = phase === 'tree' && store.isExploded
+                ? Math.max(0, 0.35 - p * 2.2)
+                : 0;
+        }
+        entityMat.uniforms.uTreeColor.value.set(store.treeColor);
+    }, -1);
+
+    return (
+        <>
+            <group ref={rotatingGroupRef}>
+                <CoreFoliage />
+                <points geometry={entityData.geometry} material={entityMat} frustumCulled={false} raycast={() => null} />
+                <points geometry={baseData.geometry} material={baseMat} frustumCulled={false} raycast={() => null} />
+
+                <group ref={ornamentGroupRef} visible={false}>
+                    <OrnamentInstances items={ornamentItems} geometry={ornamentGeometry} />
+                </group>
+
+                <TreeDecorations />
+            </group>
+
+            {/* 树下不可见点击代理体：点击圣诞树本体即可绽放回忆（0 GPU 像素开销，O(1) 射线检测） */}
+            <mesh
+                position={[0, PARTICLE_CONFIG.treeBottomY + PARTICLE_CONFIG.treeHeight / 2, 0]}
+                onClick={(e) => {
+                    const st = useStore.getState();
+                    if (!st.isExploded && st.landingPhase === 'tree') {
+                        e.stopPropagation();
+                        onParticlesClick();
+                    }
+                }}
+                onPointerOver={() => {
+                    const st = useStore.getState();
+                    if (!st.isExploded && st.landingPhase === 'tree') document.body.style.cursor = 'pointer';
+                }}
+                onPointerOut={() => {
+                    document.body.style.cursor = 'auto';
+                }}
+            >
+                <coneGeometry args={[5.6, PARTICLE_CONFIG.treeHeight, 20, 1, true]} />
+                <meshBasicMaterial visible={false} depthWrite={false} side={THREE.DoubleSide} />
+            </mesh>
+
+            <PhotoManagerOptimized photos={photoItems} isExploded={isExploded} />
+        </>
+    );
 };
 
 export const TreeParticles = React.memo(TreeParticlesComponent);
+export default TreeParticles;

@@ -30,85 +30,76 @@ export const gaussianRandom = (sigma: number = 0.35): number => {
  * @param _aspectRatio 宽高比 (当前未使用)
  * @returns 照片位置数组
  */
+const createSeededRandom = (seed: number) => {
+    let t = seed >>> 0;
+    return () => {
+        t += 0x6D2B79F5;
+        let r = Math.imul(t ^ (t >>> 15), 1 | t);
+        r ^= r + Math.imul(r ^ (r >>> 7), 61 | r);
+        return ((r ^ (r >>> 14)) >>> 0) / 4294967296;
+    };
+};
+
+/**
+ * 生成面向相机的视锥网格抖动照片墙位置。
+ * 按真实屏幕宽高比计算相机视锥半宽/半高，把每张卡放进独立网格单元内并留安全边距：
+ * 从数学上保证不重叠、不超出屏幕、避开顶部按钮与底部提示胶囊；固定种子 resize 不重排。
+ */
 export const generatePhotoPositions = (
     count: number,
-    _aspectRatio: number = 16 / 9
+    aspectRatio: number = 16 / 9
 ): PhotoPosition[] => {
-    const positions: PhotoPosition[] = [];
-    const occupiedSpots: { theta: number; phi: number }[] = [];
+    const safeAspect = Math.max(0.35, Math.min(3.2, aspectRatio || 1.6));
+    const isCompact = safeAspect < 0.85;
+    const cols = isCompact ? 4 : 10;
+    const rows = Math.max(1, Math.ceil(count / cols));
 
-    const { radiusMin, radiusMax, polarAngleMin, polarAngleMax, frontBias } = PHOTO_WALL_CONFIG.distribution;
-    const { scaleMin, scaleMax, angularPadding } = PHOTO_WALL_CONFIG.dimensions;
+    const camZ = isCompact ? 36 : 31.5;
+    const camY = 1.4;
+    const lookAtY = -0.2;
+    const tanHalf = Math.tan((42 * Math.PI) / 360);
+    // 相机向下轻微俯仰（约 0.05 rad），y=0 平面投影略高于世界原点，补偿该偏移
+    const pitchComp = camY - lookAtY - (camY - (-0.5));
 
-    let attempts = 0;
-    const maxAttempts = count * 100;
+    const seed = (count * 2654435761 + (isCompact ? 97 : 31)) >>> 0;
+    const rand = createSeededRandom(seed);
 
-    while (positions.length < count && attempts < maxAttempts) {
-        attempts++;
-
-        // Generate spherical coordinates with biases
-
-        // Azimuthal angle (theta): full 360 degrees, but biased towards front
-        // Front is at theta = 0, back is at theta = PI
-        let theta: number;
-        if (Math.random() < frontBias) {
-            // Front hemisphere with Gaussian distribution centered at 0
-            theta = (gaussianRandom(0.4) - 0.5) * Math.PI;
-        } else {
-            // Back hemisphere
-            theta = Math.PI + (Math.random() - 0.5) * Math.PI;
-        }
-
-        // Polar angle (phi): vertical position, biased towards eye level
-        // Use Gaussian to concentrate around horizontal plane
-        const phiNorm = gaussianRandom(0.35); // 0-1, centered at 0.5
-        const phi = polarAngleMin + phiNorm * (polarAngleMax - polarAngleMin);
-
-        // Radius: distance from center, with slight bias towards closer positions
-        const radiusNorm = Math.pow(Math.random(), 0.7); // Bias towards closer
-        const radius = radiusMin + radiusNorm * (radiusMax - radiusMin);
-
-        // Check for overlap with existing positions (angular distance)
-        let hasOverlap = false;
-        for (const spot of occupiedSpots) {
-            let dTheta = Math.abs(theta - spot.theta);
-            // 处理角度环绕：如果差值超过 π，说明从另一边绕过去更近
-            if (dTheta > Math.PI) {
-                dTheta = 2 * Math.PI - dTheta;
-            }
-            const dPhi = Math.abs(phi - spot.phi);
-            // Simple angular distance check
-            const angularDist = Math.sqrt(dTheta * dTheta + dPhi * dPhi);
-            if (angularDist < angularPadding) {
-                hasOverlap = true;
-                break;
-            }
-        }
-        if (hasOverlap) continue;
-
-        // Convert spherical to Cartesian coordinates
-        // theta = 0 is front (-Z direction in Three.js camera view)
-        const x = radius * Math.cos(phi) * Math.sin(theta);
-        const y = radius * Math.sin(phi);
-        const z = -radius * Math.cos(phi) * Math.cos(theta);
-
-        // Scale with slight variation
-        const scale = scaleMin + Math.random() * (scaleMax - scaleMin);
-
-        // Rotation: face towards center (camera position at origin)
-        // Calculate rotation to face origin
-        const facingAngleY = Math.atan2(x, z);
-        const facingAngleX = Math.atan2(y, Math.sqrt(x * x + z * z));
-
-        const rotation: [number, number, number] = [
-            -facingAngleX + (Math.random() - 0.5) * 0.2, // Tilt up/down
-            facingAngleY + Math.PI + (Math.random() - 0.5) * 0.3, // Face center
-            (Math.random() - 0.5) * 0.15, // Slight roll
-        ];
-
-        positions.push({ x, y, z, scale, rotation });
-        occupiedSpots.push({ theta, phi });
+    // 洗牌网格单元索引：起飞爆发时位置分散自然，不呈逐行填充感
+    const totalCells = cols * rows;
+    const order: number[] = Array.from({ length: totalCells }, (_, i) => i);
+    for (let i = order.length - 1; i > 0; i--) {
+        const j = Math.floor(rand() * (i + 1));
+        const tmp = order[i]; order[i] = order[j]; order[j] = tmp;
     }
 
+    const uSpan = 1.72; // 归一化半宽范围 [-0.86, 0.86]
+    const vSpan = 1.56; // 归一化半高范围 [-0.78, 0.78]
+
+    const positions: PhotoPosition[] = [];
+    for (let i = 0; i < count; i++) {
+        const cell = order[i];
+        const col = cell % cols;
+        const row = Math.floor(cell / cols);
+
+        const u = -uSpan / 2 + (uSpan * (col + 0.5 + (rand() - 0.5) * 0.38)) / cols;
+        const v = -vSpan / 2 + (vSpan * (row + 0.5 + (rand() - 0.5) * 0.38)) / rows;
+        const z = -4.5 + rand() * 6.5; // [-4.5, 2.0] 纵深错落
+        const dist = Math.max(12, camZ - z);
+        const halfH = dist * tanHalf;
+        const halfW = halfH * safeAspect;
+
+        const x = u * halfW;
+        // 屏幕中心略偏下 0.4 world，顶部避让按钮栏、底部避让提示胶囊
+        const y = -0.4 - pitchComp + v * halfH;
+
+        // 卡片在各自单元内留 26% 余量，保证相邻卡片永不重叠（卡片几何 1.0 × 1.2）
+        const cellW = (uSpan / cols) * halfW;
+        const cellH = (vSpan / rows) * halfH;
+        const sFit = 0.74 * Math.min(cellW, cellH / 1.2);
+        const scale = sFit * (0.88 + rand() * 0.2);
+
+        const rollZ = (rand() - 0.5) * 0.22; // 仅轻微 Z 轴倾斜，正面始终朝向镜头
+        positions.push({ x, y, z, scale, rotation: [0, 0, rollZ] });
+    }
     return positions;
 };

@@ -28,9 +28,9 @@ export const SvgTitle: React.FC<SvgTitleProps> = ({ onExitComplete, isExiting })
         const paths = svgRef.current.querySelectorAll('.path');
 
         // Initial setup for dashoffset - manual call to ensure hidden state if needed
-        paths.forEach(p => setDashoffset(p));
+        paths.forEach(p => setDashoffset(p as SVGElement));
 
-        const animation = animate(paths, {
+        const animation = animate(Array.from(paths) as SVGElement[], {
             loop: true,
             direction: 'alternate',
             strokeDashoffset: [setDashoffset, 0],

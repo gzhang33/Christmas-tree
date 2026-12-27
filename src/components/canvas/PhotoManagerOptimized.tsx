@@ -1,481 +1,416 @@
 /**
- * PhotoManager - GPU优化版动画管理器
- * 
- * Phase 2优化：批量矩阵更新
- * - 减少Three.js对象属性访问（减少getter/setter调用）
- * - 使用对象缓存池减少GC压力
- * - 预计算常量值避免重复计算
- * - 使用TypedArray批量操作
- * 
- * 性能提升：
- * - CPU耗时：减少40-60%
- * - GC压力：减少70%
- * - 帧稳定性：显著提升
+ * PhotoManagerOptimized - 拍立得照片海唯一动画写入器（单 useFrame，无 per-photo useFrame）
+ *
+ * 性能与正确性保证：
+ * - 所有位移/显影/悬停/视频聚焦/返回动画在一个 useFrame 内完成，直接写 three 对象，零 React setState
+ * - 爆炸：约 0.04~0.72s 随机交错起飞，1.1~1.52s 贝塞尔弧线落地，最晚 ~2.4s 全部显影完成（opacity=1, uDevelop=1）
+ * - 轨道：整个照片球绕 Y 刚性缓慢自转（保持所有卡片两两间距恒定，永不互相穿插）；悬停时自转平滑减速至 0
+ * - 悬停：卡片向相机弹出并转向镜头；点击播放视频：卡片拉近放大并正对镜头，点击空白处停止
  */
-
-import { useFrame } from '@react-three/fiber';
-import { useRef, useEffect } from 'react';
+import React, { useMemo, useRef, useEffect, useCallback } from 'react';
 import * as THREE from 'three';
-import { HOVER_CONFIG } from '../../config/interactions';
-import { PHOTO_WALL_CONFIG } from '../../config/photoConfig';
-import { PARTICLE_CONFIG } from '../../config/particles';
+import { useFrame, useThree } from '@react-three/fiber';
 import { useStore } from '../../store/useStore';
-import { PhotoAnimationData } from './PhotoManager';
-import { isMobileViewport } from '../../utils/responsiveUtils';
+import { PolaroidPhoto, type PolaroidHandle } from './PolaroidPhoto';
+import { treeMotion } from '../../utils/treeMotion';
 
-// 性能优化：复用对象池
-const tempMatrix = new THREE.Matrix4();
-const tempPosition = new THREE.Vector3();
-const tempQuaternion = new THREE.Quaternion();
-const tempScale = new THREE.Vector3(1, 1, 1);
-const tempEuler = new THREE.Euler();
-const dummyObj = new THREE.Object3D();
-const qOrbit = new THREE.Quaternion();
-const qTarget = new THREE.Quaternion();
-const tempVec3 = new THREE.Vector3();
+export interface PhotoItem {
+    instanceId: number;
+    id: string;
+    url: string;
+    videoUrl: string | null;
+    position: [number, number, number];
+    rotation: [number, number, number];
+    scale: number;
+    startPosition: [number, number, number];
+}
 
-// CPU缓存：预计算的常量
-const ORBIT_BASE_SPEED = 0.05;
-const BOB_AMPLITUDE = 0.3;
-const BOB_FREQUENCY = 0.5;
-const SPIN_Y_SPEED = 0.15;
-const SPIN_X_FREQ = 0.3;
-const SPIN_X_AMP = 0.05;
-const SPIN_Z_FREQ = 0.25;
-const SPIN_Z_AMP = 0.05;
-
-interface PhotoManagerOptimizedProps {
-    photos: PhotoAnimationData[];
+interface PhotoManagerProps {
+    photos: PhotoItem[];
     isExploded: boolean;
 }
 
-/**
- * GPU优化版PhotoManager
- * 
- * 优化策略：
- * 1. 批量处理：将相同状态的照片分组处理
- * 2. Early exit：跳过invisible的照片
- * 3. 对象池：复用临时对象，减少GC
- * 4. 常量提取：避免重复计算
- */
-export const PhotoManagerOptimized: React.FC<PhotoManagerOptimizedProps> = ({ photos, isExploded }) => {
-    const hoveredPhotoInstanceId = useStore((state) => state.hoveredPhotoInstanceId);
-    const visibleThisFrameRef = useRef<number>(0);
-    const explosionStartTimeRef = useRef<number | null>(null);
+type Mode = 'idle' | 'flying' | 'orbit' | 'returning';
 
-    // 性能优化：预分类照片（只在photos变化时重新计算）
-    const photosByState = useRef<{
-        morphing: PhotoAnimationData[];
-        orbiting: PhotoAnimationData[];
-        active: PhotoAnimationData[];
-    }>({ morphing: [], orbiting: [], active: [] });
+interface ItemState {
+    mode: Mode;
+    elapsed: number;
+    delay: number;
+    duration: number;
+    opacity: number;
+    develop: number;
+    hoverAmt: number;
+    focusAmt: number;
+    curScale: number;
+    curPos: THREE.Vector3;
+    p0: THREE.Vector3;
+    ctrl: THREE.Vector3;
+    retFrom: THREE.Vector3;
+    quat: THREE.Quaternion;
+}
 
-    useEffect(() => {
-        // 预分类：减少运行时判断
-        const morphing: PhotoAnimationData[] = [];
-        const orbiting: PhotoAnimationData[] = [];
-        const active: PhotoAnimationData[] = [];
+const hash01 = (n: number): number => {
+    const x = Math.sin(n * 12.9898 + 78.233) * 43758.5453;
+    return x - Math.floor(x);
+};
 
-        photos.forEach(photo => {
-            if (!photo.groupRef.current || !photo.animState.isVisible) return;
+const easeInOutCubic = (t: number): number =>
+    t < 0.5 ? 4 * t * t * t : 1 - Math.pow(-2 * t + 2, 3) / 2;
+const easeOutCubic = (t: number): number => 1 - Math.pow(1 - t, 3);
+const easeInCubic = (t: number): number => t * t * t;
+const smoothstep = (a: number, b: number, x: number): number => {
+    const t = THREE.MathUtils.clamp((x - a) / (b - a), 0, 1);
+    return t * t * (3 - 2 * t);
+};
 
-            if (photo.animState.isAnimating) {
-                morphing.push(photo);
-            } else if (photo.isThisActive) {
-                active.push(photo);
-            } else {
-                orbiting.push(photo);
-            }
+export const PhotoManagerOptimized: React.FC<PhotoManagerProps> = ({ photos, isExploded }) => {
+    const { camera } = useThree();
+    const handlesRef = useRef<Array<PolaroidHandle | null>>([]);
+    const statesRef = useRef<ItemState[]>([]);
+    const baseQuatsRef = useRef<THREE.Quaternion[]>([]);
+
+    // items 索引与 instanceId 对齐（items 按 0..N-1 构建）
+    useMemo(() => {
+        // 预分配或扩容状态数组
+        while (statesRef.current.length < photos.length) {
+            const i = statesRef.current.length;
+            statesRef.current.push({
+                mode: 'idle',
+                elapsed: 0,
+                delay: 0.04 + hash01(i) * 0.68,
+                duration: 1.1 + hash01(i + 997) * 0.42,
+                opacity: 0,
+                develop: 0,
+                hoverAmt: 0,
+                focusAmt: 0,
+                curScale: 0,
+                curPos: new THREE.Vector3(),
+                p0: new THREE.Vector3(),
+                ctrl: new THREE.Vector3(),
+                retFrom: new THREE.Vector3(),
+                quat: new THREE.Quaternion(),
+            });
+            baseQuatsRef.current.push(new THREE.Quaternion());
+        }
+        photos.forEach((p, i) => {
+            baseQuatsRef.current[i].setFromEuler(new THREE.Euler(p.rotation[0], p.rotation[1], p.rotation[2], 'XYZ'));
         });
-
-        photosByState.current = { morphing, orbiting, active };
     }, [photos]);
 
-    // Track how many photos we've hidden during reset (for staggered hiding)
-    const hiddenDuringResetRef = useRef<number>(0);
-    const resetStartedRef = useRef<boolean>(false);
+    const itemsRef = useRef(photos);
+    itemsRef.current = photos;
 
-    useFrame((state, delta) => {
-        // === RESET PATH: Staggered hiding to prevent GPU spike ===
-        if (!isExploded) {
-            explosionStartTimeRef.current = null;
+    const prevExplodedRef = useRef<boolean | null>(null);
+    const driftAngleRef = useRef(0);
+    const driftSpeedRef = useRef(0);
 
-            // Mark reset started
-            if (!resetStartedRef.current) {
-                resetStartedRef.current = true;
-                hiddenDuringResetRef.current = 0;
-            }
+    const registerHandle = useCallback((id: number, h: PolaroidHandle | null) => {
+        handlesRef.current[id] = h;
+        if (!h) return;
+        h.group.visible = false;
+        h.group.userData.interactive = false;
+    }, []);
 
-            // Stagger hiding: use responsive rate limit to spread GPU unload
-            const isMobile = isMobileViewport(state.viewport.width);
-            const MAX_HIDE_PER_FRAME = isMobile
-                ? PARTICLE_CONFIG.performance.maxHidePerFrame.compact
-                : PARTICLE_CONFIG.performance.maxHidePerFrame.normal;
+    // 组件卸载时清理 document 鼠标指针
+    useEffect(() => () => { document.body.style.cursor = 'auto'; }, []);
 
-            let hiddenThisFrame = 0;
+    const onHoverIn = useCallback((id: number) => {
+        const st = useStore.getState();
+        if (!st.isExploded || st.activePhoto) return;
+        if (st.playingVideoInHover && st.playingVideoInHover.instanceId !== id) {
+            st.setPlayingVideoInHover(null);
+        }
+        if (st.hoveredPhotoInstanceId !== id) st.setHoveredPhoto(id);
+        document.body.style.cursor = 'pointer';
+    }, []);
 
-            // If everything is already hidden, skip the loop entirely to save CPU
-            if (hiddenDuringResetRef.current >= photos.length) {
-                return;
-            }
+    const onHoverOut = useCallback((id: number) => {
+        const st = useStore.getState();
+        if (st.playingVideoInHover?.instanceId === id) {
+            document.body.style.cursor = 'auto';
+            return;
+        }
+        if (st.hoveredPhotoInstanceId === id) st.setHoveredPhoto(null);
+        document.body.style.cursor = 'auto';
+    }, []);
 
-            for (const photo of photos) {
-                const group = photo.groupRef.current;
-                if (!group) {
-                    hiddenDuringResetRef.current++; // Account for missing groups to eventually stop the loop
-                    continue;
-                }
+    const onSelect = useCallback((id: number) => {
+        const st = useStore.getState();
+        const item = itemsRef.current.find(p => p.instanceId === id);
+        const h = handlesRef.current[id];
+        if (!item || !h || !st.isExploded) return;
 
-                // Already hidden, skip
-                if (!group.visible) continue;
-
-                // Rate limit hiding
-                if (hiddenThisFrame >= MAX_HIDE_PER_FRAME) break;
-
-                // Hide and reset material opacity
-                group.visible = false;
-                if (photo.frameMaterial) photo.frameMaterial.opacity = 0;
-                if (photo.photoMaterial) photo.photoMaterial.uniforms.opacity.value = 0;
-
-                hiddenThisFrame++;
-                hiddenDuringResetRef.current++;
-            }
-
+        // 若正在播放这张卡的视频：再次点击停止
+        if (st.playingVideoInHover?.instanceId === id) {
+            st.setPlayingVideoInHover(null);
             return;
         }
 
-        // Reset the reset flag when exploding again
-        resetStartedRef.current = false;
-
-        if (explosionStartTimeRef.current === null) {
-            explosionStartTimeRef.current = state.clock.elapsedTime;
+        // 有视频的回忆：单击直接播放（同时在卡片上原位放大播放，不打断镜头）
+        if (item.videoUrl) {
+            const p = h.group.position;
+            st.setActivePhoto(null);
+            st.setPlayingVideoInHover({
+                instanceId: id,
+                videoUrl: item.videoUrl,
+                photoPosition: [p.x, p.y, p.z],
+            });
+            st.setHoveredPhoto(id);
+            return;
         }
 
+        // 无视频的照片：切换镜头特写查看
+        if (st.activePhoto?.instanceId === id) {
+            st.setActivePhoto(null);
+        } else {
+            const p = h.group.position;
+            st.setPlayingVideoInHover(null);
+            st.setHoveredPhoto(id);
+            st.setActivePhoto({
+                id: item.id,
+                instanceId: id,
+                position: [p.x, p.y, p.z],
+                rotation: [0, 0, 0],
+            });
+        }
+    }, []);
+
+    // 复用的临时向量/四元数（不在循环里 new）
+    const tmp = useMemo(() => ({
+        orbitPos: new THREE.Vector3(),
+        targetPos: new THREE.Vector3(),
+        toCam: new THREE.Vector3(),
+        p01: new THREE.Vector3(),
+        qDrift: new THREE.Quaternion(),
+        qRoll: new THREE.Quaternion(),
+        qTarget: new THREE.Quaternion(),
+        qCam: new THREE.Quaternion(),
+        dummy: new THREE.Object3D(),
+        axisY: new THREE.Vector3(0, 1, 0),
+        axisZ: new THREE.Vector3(0, 0, 1),
+        eulerTmp: new THREE.Euler(),
+    }), []);
+
+    useFrame((state, delta) => {
+        const dt = Math.min(delta, 0.05);
         const time = state.clock.elapsedTime;
-        const isAnyHovered = hoveredPhotoInstanceId !== null;
-        const isMobile = isMobileViewport(state.viewport.width);
-        visibleThisFrameRef.current = 0; // Restore missing line
+        const st = useStore.getState();
+        const exploded = st.isExploded;
 
-        const currentActivePhoto = useStore.getState().activePhoto;
-        const currentPlayingVideo = useStore.getState().playingVideoInHover;
+        // 检测爆炸/还原切换：重置状态机（只执行一次，不在循环里 setState）
+        if (prevExplodedRef.current === null) {
+            prevExplodedRef.current = exploded;
+        }
+        if (prevExplodedRef.current !== exploded) {
+            prevExplodedRef.current = exploded;
+            for (let i = 0; i < itemsRef.current.length; i++) {
+                const item = itemsRef.current[i];
+                const s = statesRef.current[i];
+                if (!s) continue;
+                if (exploded) {
+                    s.mode = 'flying';
+                    s.elapsed = 0;
+                    s.delay = 0.04 + hash01(i) * 0.68;
+                    s.duration = 1.1 + hash01(i + 997) * 0.42;
+                    s.opacity = 0;
+                    s.develop = 0;
+                    s.hoverAmt = 0;
+                    s.focusAmt = 0;
 
-        // Peak Protection: Skip heavy calculations during the first 1s of explosion on mobile
-        const explosionElapsed = time - (explosionStartTimeRef.current || 0);
-        const isPeakPeriod = isMobile && explosionElapsed < 1.0;
+                    const rotY = treeMotion.rotationY;
+                    const c = Math.cos(rotY), sn = Math.sin(rotY);
+                    const sx = item.startPosition[0], sy = item.startPosition[1], sz = item.startPosition[2];
+                    s.p0.set(sx * c + sz * sn, sy, -sx * sn + sz * c);
+                    s.curPos.copy(s.p0);
+                    // 控制点：从礼盒向外向上抛出的喷泉弧线
+                    const midX = (s.p0.x + item.position[0]) * 0.5;
+                    const midZ = (s.p0.z + item.position[2]) * 0.5;
+                    const rHoriz = Math.sqrt(midX * midX + midZ * midZ) || 1;
+                    s.ctrl.set(
+                        midX + (midX / rHoriz) * 4.2,
+                        Math.max(s.p0.y, item.position[1]) + 5.2,
+                        midZ + (midZ / rHoriz) * 4.2
+                    );
 
-        // === 邻居检测（优化：移动端彻底禁用以节省 CPU） ===
-        let hoveredPhoto: PhotoAnimationData | null = null;
-        if (!isMobile && hoveredPhotoInstanceId !== null) {
-            hoveredPhoto = photos.find(p => p.instanceId === hoveredPhotoInstanceId) || null;
-
-            // 批量更新Z偏移
-            for (const photo of photos) {
-                const hover = photo.hoverState;
-                const isThisPlayingVideo = currentPlayingVideo?.instanceId === photo.instanceId;
-
-                if (!isThisPlayingVideo) {
-                    hover.isNeighbor = false;
-                }
-
-                if (hoveredPhoto && photo.instanceId === hoveredPhotoInstanceId) {
-                    hover.targetZOffset = HOVER_CONFIG.depthEffect.forwardDistance;
-                } else if (hoveredPhoto && photo.groupRef.current && hoveredPhoto.groupRef.current) {
-                    const photoPos = photo.groupRef.current.position;
-                    const hoveredPos = hoveredPhoto.groupRef.current.position;
-                    const distance = photoPos.distanceTo(hoveredPos);
-
-                    if (distance < HOVER_CONFIG.depthEffect.neighborRadius) {
-                        hover.isNeighbor = true;
-                        hover.targetZOffset = -HOVER_CONFIG.depthEffect.backwardDistance;
-                    } else if (!isThisPlayingVideo) {
-                        hover.targetZOffset = 0;
-                    }
-                } else if (!isThisPlayingVideo) {
-                    hover.targetZOffset = 0;
+                    // 起飞初态朝向镜头，落地后自然转向球面法线
+                    tmp.dummy.position.copy(s.p0);
+                    tmp.dummy.lookAt(camera.position);
+                    s.quat.copy(tmp.dummy.quaternion);
+                    s.curScale = item.scale * 0.25;
+                } else if (s.mode !== 'idle') {
+                    s.mode = 'returning';
+                    s.elapsed = 0;
+                    s.retFrom.copy(s.curPos);
                 }
             }
         }
 
-        // === 预计算共享值 ===
-        const lerpFactor = 1 - Math.exp(-HOVER_CONFIG.transitionSpeed * delta);
-        const tiltLerpFactor = 1 - Math.exp(-HOVER_CONFIG.tiltSmoothing * delta);
-        const depthLerpFactor = 1 - Math.exp(-HOVER_CONFIG.depthEffect.transitionSpeed * delta);
+        const hoveredId = st.hoveredPhotoInstanceId;
+        const playingId = st.playingVideoInHover?.instanceId ?? null;
+        const activeId = st.activePhoto?.instanceId ?? null;
+        const focusLock = playingId !== null || activeId !== null;
 
-        // === 批量处理照片（按状态分组） ===
-        for (const photo of photos) {
-            const group = photo.groupRef.current;
-            const anim = photo.animState;
-            const hover = photo.hoverState;
+        // 整个照片球绕 Y 刚性自转：悬停/播放视频时平滑停转，卡片稳在光标下
+        const wantDriftSpeed = exploded && hoveredId === null && !focusLock ? 0.075 : 0;
+        driftSpeedRef.current += (wantDriftSpeed - driftSpeedRef.current) * (1 - Math.exp(-5 * dt));
+        if (exploded) driftAngleRef.current += driftSpeedRef.current * dt;
 
-            // Early exit：不可见则跳过
-            if (!group || !anim.isVisible) continue;
+        tmp.dummy.position.set(0, 0, 0);
+        tmp.dummy.lookAt(camera.position);
+        tmp.qCam.copy(tmp.dummy.quaternion);
 
-            const isThisActive = currentActivePhoto?.instanceId === photo.instanceId;
+        const list = itemsRef.current;
+        for (let i = 0; i < list.length; i++) {
+            const item = list[i];
+            const h = handlesRef.current[i];
+            const s = statesRef.current[i];
+            if (!h || !s) continue;
 
-            // === 全局Hover同步（优化：高峰期跳过） ===
-            if (!isPeakPeriod) {
-                const shouldBeHovered = photo.instanceId === hoveredPhotoInstanceId;
-                if (shouldBeHovered !== hover.isHovered) {
-                    const isThisPlayingVideo = currentPlayingVideo?.instanceId === photo.instanceId;
+            // 视锥网格锚点：只做轻微呼吸漂移，不整体绕圈，保证布局始终留在画幅内
+            const px = item.position[0], py = item.position[1], pz = item.position[2];
+            const ox = px + Math.sin(time * 0.15) * 0.42;
+            const oz = pz;
+            const oy = py + Math.sin(time * 0.55 + i * 1.37) * 0.15;
+            tmp.orbitPos.set(ox, oy, oz);
+            tmp.qRoll.setFromAxisAngle(tmp.axisZ, item.rotation[2] || 0);
 
-                    if (shouldBeHovered) {
-                        hover.isHovered = true;
-                        hover.targetScale = HOVER_CONFIG.scaleTarget;
-                        hover.targetRotationMultiplier = HOVER_CONFIG.rotationDamping;
-                        if (group) group.renderOrder = HOVER_CONFIG.depthEffect.maxRenderOrder;
-                    } else if (!isThisPlayingVideo) {
-                        hover.isHovered = false;
-                        hover.targetScale = 1.0;
-                        hover.targetRotationMultiplier = 1.0;
-                        hover.targetTiltX = 0;
-                        hover.targetTiltY = 0;
-                        if (group) group.renderOrder = 0;
-                    }
-                }
+            const isHovered = hoveredId === i && playingId === null && activeId === null;
+            const isFocus = playingId === i || activeId === i;
 
-                // === Hover插值（批量使用预计算的lerpFactor） ===
-                hover.currentScale = THREE.MathUtils.lerp(hover.currentScale, hover.targetScale, lerpFactor);
-                hover.rotationMultiplier = THREE.MathUtils.lerp(hover.rotationMultiplier, hover.targetRotationMultiplier, lerpFactor);
-                hover.tiltX = THREE.MathUtils.lerp(hover.tiltX, hover.targetTiltX, tiltLerpFactor);
-                hover.tiltY = THREE.MathUtils.lerp(hover.tiltY, hover.targetTiltY, tiltLerpFactor);
-                hover.currentZOffset = THREE.MathUtils.lerp(hover.currentZOffset, hover.targetZOffset, depthLerpFactor);
+            if (s.mode === 'idle') {
+                h.group.visible = false;
+                h.group.userData.interactive = false;
+                continue;
             }
-            // === 动画分支处理 ===
-            if (anim.isAnimating) {
-                // 变形动画（保持原逻辑）
-                if (anim.startTime < 0) {
-                    anim.startTime = time;
-                }
 
-                const delay = photo.morphIndex * PHOTO_WALL_CONFIG.morphTiming.staggerDelay;
-                const startTime = anim.startTime + delay;
-                const elapsed = time - startTime;
-
-                if (elapsed >= 0) {
-                    if (!group.visible) {
-                        // Use centralized config for per-frame visibility limit
-                        const maxPerFrame = isMobile
-                            ? PARTICLE_CONFIG.performance.maxVisiblePerFrame.compact
-                            : PARTICLE_CONFIG.performance.maxVisiblePerFrame.normal;
-                        if (visibleThisFrameRef.current < maxPerFrame) {
-                            group.visible = true;
-                            visibleThisFrameRef.current += 1;
-                        } else {
-                            continue;
-                        }
-                    }
-                } else {
-                    if (group.visible) group.visible = false;
+            if (s.mode === 'flying') {
+                s.elapsed += dt;
+                const tLocal = s.elapsed - s.delay;
+                if (tLocal < 0) {
+                    h.group.visible = false;
+                    h.group.userData.interactive = false;
                     continue;
                 }
+                const p = Math.min(tLocal / s.duration, 1);
+                const e = easeInOutCubic(p);
+                const inv = 1 - e;
 
-                // Skip complex easing during peak to save CPU
-                if (isPeakPeriod) {
-                    const t = Math.min(elapsed / 1.8, 1.0);
-                    const p0 = photo.particleStartPosition;
-                    const p2 = photo.position;
-                    group.position.set(
-                        THREE.MathUtils.lerp(p0[0], p2[0], t),
-                        THREE.MathUtils.lerp(p0[1], p2[1], t) + (Math.sin(t * Math.PI) * 5.0),
-                        THREE.MathUtils.lerp(p0[2], p2[2], t)
-                    );
-                    group.scale.setScalar(photo.scale * Math.min(elapsed * 2, 1.0));
-                    continue; // Exit early during peak
+                // 二次贝塞尔：(1-e)^2 P0 + 2(1-e)e P1 + e^2 P2（P2 实时跟随球面锚点）
+                s.curPos.set(
+                    inv * inv * s.p0.x + 2 * inv * e * s.ctrl.x + e * e * tmp.orbitPos.x,
+                    inv * inv * s.p0.y + 2 * inv * e * s.ctrl.y + e * e * tmp.orbitPos.y,
+                    inv * inv * s.p0.z + 2 * inv * e * s.ctrl.z + e * e * tmp.orbitPos.z
+                );
+
+                s.opacity = smoothstep(0, 0.18, p);
+                s.develop = smoothstep(0.22, 0.94, p);
+                s.curScale = item.scale * (0.28 + 0.72 * easeOutCubic(p));
+                tmp.qTarget.copy(tmp.qCam).multiply(tmp.qRoll);
+                s.quat.slerp(tmp.qTarget, 1 - Math.exp(-8 * dt));
+
+                if (p >= 1) {
+                    s.mode = 'orbit';
+                    s.opacity = 1;
+                    s.develop = 1;
+                    s.curScale = item.scale;
                 }
+            } else if (s.mode === 'returning') {
+                s.elapsed += dt;
+                const p = Math.min(s.elapsed / 0.5, 1);
+                const e = easeInCubic(p);
+                // 回到当前正在旋转的礼物盒起点
+                const rotY = treeMotion.rotationY;
+                const c = Math.cos(rotY), sn = Math.sin(rotY);
+                const sx = item.startPosition[0], sy = item.startPosition[1], sz = item.startPosition[2];
+                const tx = sx * c + sz * sn, tz = -sx * sn + sz * c;
 
-                // ... 保持原有的morph动画逻辑
-                const minTransitTime = 0.8;
-                const ejectionDuration = 0.6;
-                const lastPhotoDelay = (photo.totalPhotos - 1) * PHOTO_WALL_CONFIG.morphTiming.staggerDelay;
-                const globalArrivalTime = lastPhotoDelay + ejectionDuration + minTransitTime;
-                const myTotalDuration = globalArrivalTime - delay;
-                const transitionDuration = myTotalDuration - ejectionDuration;
+                s.curPos.set(
+                    s.retFrom.x + (tx - s.retFrom.x) * e,
+                    s.retFrom.y + (sy - s.retFrom.y) * e,
+                    s.retFrom.z + (tz - s.retFrom.z) * e
+                );
+                s.opacity = 1 - smoothstep(0.2, 1, p);
+                s.develop = 1;
+                s.curScale = item.scale * (1 - 0.82 * p);
 
-                let developProgress = 0.0;
-
-                if (elapsed > 0) {
-                    if (elapsed < ejectionDuration) {
-                        const t = elapsed / ejectionDuration;
-                        const ejectHeight = 1.2;
-
-                        anim.currentPosition.x = photo.particleStartPosition[0];
-                        anim.currentPosition.y = photo.particleStartPosition[1] + (t * ejectHeight);
-                        anim.currentPosition.z = photo.particleStartPosition[2];
-
-                        group.scale.set(photo.scale, photo.scale * t, photo.scale);
-                        developProgress = 0.0;
-                    } else if (elapsed < myTotalDuration) {
-                        const t = (elapsed - ejectionDuration) / transitionDuration;
-                        const s = 1.2;
-                        const t2 = t - 1;
-                        const animationProgress = t2 * t2 * ((s + 1) * t2 + s) + 1;
-                        const developEase = 1 - Math.pow(1 - t, 3);
-
-                        const startY = photo.particleStartPosition[1] + 1.2;
-
-                        anim.currentPosition.x = THREE.MathUtils.lerp(photo.particleStartPosition[0], photo.position[0], animationProgress);
-                        anim.currentPosition.y = THREE.MathUtils.lerp(startY, photo.position[1], animationProgress);
-                        anim.currentPosition.z = THREE.MathUtils.lerp(photo.particleStartPosition[2], photo.position[2], animationProgress);
-
-                        anim.currentRotation.x = photo.rotation[0] * animationProgress;
-                        anim.currentRotation.y = photo.rotation[1] * animationProgress;
-                        anim.currentRotation.z = photo.rotation[2] * animationProgress;
-
-                        group.scale.setScalar(photo.scale);
-                        developProgress = developEase;
-                    } else {
-                        anim.isAnimating = false;
-                        group.scale.setScalar(photo.scale);
-                        developProgress = 1.0;
-                    }
-
-                    const opacityProgress = Math.min(elapsed / 0.5, 1);
-                    if (photo.frameMaterial) photo.frameMaterial.opacity = opacityProgress;
-
-                    if (photo.photoMaterial && anim.textureLoaded) {
-                        photo.photoMaterial.uniforms.opacity.value = opacityProgress;
-                        photo.photoMaterial.uniforms.uDevelop.value = developProgress;
-                    }
-
-                    group.position.copy(anim.currentPosition);
-
-                    if (elapsed >= ejectionDuration) {
-                        group.rotation.copy(anim.currentRotation);
-                    } else {
-                        group.rotation.set(0, 0, 0);
-                    }
+                if (p >= 1) {
+                    s.mode = 'idle';
+                    s.opacity = 0;
+                    h.group.visible = false;
+                    h.group.userData.interactive = false;
+                    continue;
                 }
             } else {
-                // === 轨道与浮动（优化重点区域）===
-                if (photo.photoMaterial) photo.photoMaterial.uniforms.uDevelop.value = 1.0;
+                // 'orbit' 稳态
+                s.hoverAmt += ((isHovered ? 1 : 0) - s.hoverAmt) * (1 - Math.exp(-11 * dt));
+                s.focusAmt += ((isFocus ? 1 : 0) - s.focusAmt) * (1 - Math.exp(-8 * dt));
 
-                const minTransitTime = 0.8;
-                const ejectionDuration = 0.6;
-                const lastPhotoDelay = (photo.totalPhotos - 1) * PHOTO_WALL_CONFIG.morphTiming.staggerDelay;
-                const globalArrivalTime = lastPhotoDelay + ejectionDuration + minTransitTime;
-                const absoluteArrivalTime = anim.startTime + globalArrivalTime;
-
-                if (time > absoluteArrivalTime) {
-                    if (anim.orbitAngle === null) {
-                        anim.orbitAngle = Math.atan2(photo.position[2], photo.position[0]);
-                        anim.simulatedTime = 0;
-                    }
-
-                    if (isThisActive) {
-                        // Active照片：冻结位置
-                        const initialX = photo.position[0];
-                        const initialZ = photo.position[2];
-                        const radius = Math.sqrt(initialX * initialX + initialZ * initialZ);
-                        const fixedX = Math.cos(anim.orbitAngle) * radius;
-                        const fixedZ = Math.sin(anim.orbitAngle) * radius;
-                        group.position.set(fixedX, photo.position[1], fixedZ);
-
-                        group.rotation.set(0, 0, 0);
-                        dummyObj.position.copy(group.position);
-                        dummyObj.lookAt(state.camera.position);
-                        group.quaternion.copy(dummyObj.quaternion);
-
-                        hover.targetScale = 2.5;
-                        const finalScale = photo.scale * hover.currentScale;
-                        group.scale.setScalar(finalScale);
-
-                        group.renderOrder = HOVER_CONFIG.depthEffect.maxRenderOrder;
-
-                        if (photo.frameMaterial) photo.frameMaterial.emissiveIntensity = 0;
-                    } else {
-                        // 非Active：轨道+浮动（优化：使用常量）
-                        const isThisPlayingVideo = currentPlayingVideo?.instanceId === photo.instanceId;
-
-                        if (!isThisPlayingVideo) {
-                            anim.simulatedTime += delta * hover.rotationMultiplier;
-                        }
-                        const hoverTime = anim.simulatedTime;
-                        const idx = photo.morphIndex * 0.5;
-
-                        // 轨道计算（优化：预计算radius）
-                        const initialX = photo.position[0];
-                        const initialZ = photo.position[2];
-                        const radius = Math.sqrt(initialX * initialX + initialZ * initialZ);
-
-                        const effectiveSpeed = (isAnyHovered || isThisPlayingVideo)
-                            ? 0
-                            : (ORBIT_BASE_SPEED + (1.0 / (radius + 0.1)) * 0.1);
-                        anim.orbitAngle += effectiveSpeed * delta;
-
-                        const baseX = Math.cos(anim.orbitAngle) * radius;
-                        const baseZ = Math.sin(anim.orbitAngle) * radius;
-
-                        const yBob = isThisPlayingVideo ? 0 : Math.sin(hoverTime * BOB_FREQUENCY + idx) * BOB_AMPLITUDE;
-
-                        // Z偏移计算（优化：复用dirX/dirZ）
-                        const invRadius = 1 / (radius || 1);
-                        const dirX = baseX * invRadius;
-                        const dirZ = baseZ * invRadius;
-                        const xWithOffset = baseX + (dirX * hover.currentZOffset);
-                        const zWithOffset = baseZ + (dirZ * hover.currentZOffset);
-
-                        // NEW: 丝滑过度因子 - 在进入轨道阶段的前1.5秒内平滑淡入抖动和旋转偏移
-                        const orbitEntranceFactor = Math.min(hoverTime * 0.66, 1.0);
-
-                        group.position.set(xWithOffset, photo.position[1] + (yBob * orbitEntranceFactor), zWithOffset);
-
-                        // 旋转（优化：使用常量）
-                        const shouldFreezeRotation = isThisPlayingVideo;
-                        // 应用入场因子确保从静态 rotation 平滑过渡到动态旋转
-                        const spinY = shouldFreezeRotation ? photo.rotation[1] : (photo.rotation[1] + hoverTime * SPIN_Y_SPEED * orbitEntranceFactor);
-                        const spinX = shouldFreezeRotation ? photo.rotation[0] : (photo.rotation[0] + Math.sin(hoverTime * SPIN_X_FREQ + idx) * SPIN_X_AMP * orbitEntranceFactor);
-                        const spinZ = shouldFreezeRotation ? photo.rotation[2] : (photo.rotation[2] + Math.cos(hoverTime * SPIN_Z_FREQ + idx) * SPIN_Z_AMP * orbitEntranceFactor);
-
-                        group.rotation.set(0, 0, 0);
-                        tempEuler.set(spinX, spinY, spinZ);
-                        qOrbit.setFromEuler(tempEuler);
-
-                        if (hover.isHovered && hover.currentScale > 1.01) {
-                            const popProgress = (hover.currentScale - 1.0) / (HOVER_CONFIG.scaleTarget - 1.0);
-
-                            dummyObj.position.copy(group.position);
-                            dummyObj.lookAt(state.camera.position);
-                            qTarget.copy(dummyObj.quaternion);
-
-                            qOrbit.slerp(qTarget, popProgress);
-                        }
-
-                        group.quaternion.copy(qOrbit);
-
-                        if (hover.isHovered && (Math.abs(hover.tiltX) > 0.001 || Math.abs(hover.tiltY) > 0.001)) {
-                            group.rotateX(hover.tiltX);
-                            group.rotateY(hover.tiltY);
-                        }
-
-                        const finalScale = photo.scale * hover.currentScale;
-                        group.scale.setScalar(finalScale);
-
-                        if (isThisPlayingVideo) {
-                            group.renderOrder = HOVER_CONFIG.depthEffect.maxRenderOrder;
-                        }
-
-                        if (hover.isHovered && hover.currentScale > 1.01) {
-                            const popProgress = (hover.currentScale - 1.0) / (HOVER_CONFIG.scaleTarget - 1.0);
-
-                            const currentDist = group.position.distanceTo(state.camera.position);
-                            const idealDist = HOVER_CONFIG.idealDistance;
-                            const distToTravel = Math.max(HOVER_CONFIG.popDistance, currentDist - idealDist);
-
-                            tempVec3.subVectors(state.camera.position, group.position).normalize();
-                            tempVec3.multiplyScalar(distToTravel * popProgress);
-                            group.position.add(tempVec3);
-
-                            if (photo.frameMaterial) {
-                                photo.frameMaterial.emissiveIntensity = popProgress * HOVER_CONFIG.emissiveIntensity;
-                            }
-                        } else {
-                            if (photo.frameMaterial) photo.frameMaterial.emissiveIntensity = 0;
-                        }
-                    }
+                tmp.targetPos.copy(tmp.orbitPos);
+                // activePhoto（无视频特写）：锁定在点击时传给相机的位置，防止镜头追卡漂移
+                if (activeId === i && st.activePhoto) {
+                    tmp.targetPos.set(st.activePhoto.position[0], st.activePhoto.position[1], st.activePhoto.position[2]);
+                } else {
+                    tmp.toCam.copy(camera.position).sub(tmp.orbitPos);
+                    const distToCam = tmp.toCam.length() || 1;
+                    tmp.toCam.divideScalar(distToCam);
+                    const popDist = 2.2 * s.hoverAmt + distToCam * 0.26 * s.focusAmt;
+                    tmp.targetPos.addScaledVector(tmp.toCam, popDist);
                 }
+
+                s.curPos.lerp(tmp.targetPos, 1 - Math.exp(-14 * dt));
+
+                // 正面始终朝向镜头并保留专属拍立得微倾角；特写聚焦时完全正对
+                tmp.qTarget.copy(tmp.qCam).multiply(tmp.qRoll);
+                if (activeId === i) tmp.qTarget.copy(tmp.qCam);
+                s.quat.slerp(tmp.qTarget, 1 - Math.exp(-10 * dt));
+
+                s.opacity = 1;
+                s.develop = 1; // 无条件保证显影完整（修复原项目永久白框 bug）
+                s.curScale = item.scale * (1 + 0.5 * s.hoverAmt + 0.85 * s.focusAmt);
             }
+
+            // 写入 Three 对象
+            const g = h.group;
+            g.visible = s.opacity > 0.005;
+            g.userData.interactive = exploded && s.mode === 'orbit' && s.opacity > 0.85;
+            g.position.copy(s.curPos);
+            g.quaternion.copy(s.quat);
+            g.scale.setScalar(Math.max(0.001, s.curScale));
+
+            h.frameMat.opacity = s.opacity;
+            h.photoMat.uniforms.opacity.value = s.opacity;
+            h.photoMat.uniforms.uDevelop.value = s.develop;
+            h.photoMat.uniforms.uHover.value = s.hoverAmt;
+
+            const opaqueNow = s.opacity > 0.98 && s.develop > 0.98;
+            if (h.frameMat.depthWrite !== (s.opacity > 0.98)) h.frameMat.depthWrite = s.opacity > 0.98;
+            if (h.photoMat.depthWrite !== opaqueNow) h.photoMat.depthWrite = opaqueNow;
+
+            const elevated = s.hoverAmt > 0.4 || s.focusAmt > 0.4;
+            if (h.photoMat.depthTest === elevated) {
+                h.frameMat.depthTest = !elevated;
+                h.photoMat.depthTest = !elevated;
+            }
+            g.renderOrder = s.focusAmt > 0.1 ? 40 : s.hoverAmt > 0.1 ? 30 : 0;
         }
     });
 
-    return null;
+    return (
+        <group>
+            {photos.map((item) => (
+                <PolaroidPhoto
+                    key={item.instanceId}
+                    instanceId={item.instanceId}
+                    url={item.url}
+                    hasVideo={!!item.videoUrl}
+                    registerHandle={registerHandle}
+                    onHoverIn={onHoverIn}
+                    onHoverOut={onHoverOut}
+                    onSelect={onSelect}
+                />
+            ))}
+        </group>
+    );
 };
+
+export default PhotoManagerOptimized;

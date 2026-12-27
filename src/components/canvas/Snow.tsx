@@ -1,145 +1,130 @@
-import React, { useRef, useMemo, useEffect } from 'react';
-import { useFrame } from '@react-three/fiber';
+/**
+ * Snow - 干净柔和的雪夜飘雪
+ * 单 InstancedMesh（1 draw call），相机朝向 billboard 避免侧看白线，初始雪片已铺满视野。
+ */
+import React, { useMemo, useRef, useLayoutEffect } from 'react';
 import * as THREE from 'three';
-import { SNOW_CONFIG, SNOW_DEFAULTS } from '../../config/snow';
-import { useStore } from '../../store/useStore';
+import { useFrame } from '@react-three/fiber';
+import { useSnowTexture } from '../../hooks/useSnowTexture';
+import { SNOW_CONFIG } from '../../config/snow';
 
 interface SnowProps {
-  count?: number;
-  speed?: number;
-  wind?: number;
+    count?: number;
+    speed?: number;
+    wind?: number;
 }
 
-import { useSnowTexture } from '../../hooks/useSnowTexture';
+interface FlakeData {
+    x: number; y: number; z: number;
+    speed: number;
+    spin: number;
+    spinSpeed: number;
+    swayFreq: number;
+    swayPhase: number;
+    scale: number;
+}
 
-// PERFORMANCE: Wrap component in React.memo
-export const Snow = React.memo(({
-  count = SNOW_DEFAULTS.count,
-  speed = SNOW_DEFAULTS.speed,
-  wind = SNOW_DEFAULTS.wind
-}: SnowProps) => {
-  const mesh = useRef<THREE.InstancedMesh>(null);
-  const dummy = useMemo(() => new THREE.Object3D(), []);
+const SNOW_GROUP_Z = -12; // 整体后移，远离相机（相机 z≈30），杜绝贴脸糊屏大白块
 
-  // Use the shared hook for consistent texture
-  const snowflakeTexture = useSnowTexture();
+export const Snow: React.FC<SnowProps> = ({ count = 800, speed = 1.0, wind = 0.5 }) => {
+    const meshRef = useRef<THREE.InstancedMesh>(null);
+    const texture = useSnowTexture();
+    const dummy = useMemo(() => new THREE.Object3D(), []);
+    const cfg = SNOW_CONFIG;
 
-  // Subscribe to morphing state for throttling during explosion
-  const treeMorphState = useStore((state) => state.treeMorphState);
+    const safeCount = Math.max(0, Math.min(2000, Math.floor(count)));
 
-  // Frame skip counter for throttling during explosion peak
-  const frameSkipRef = useRef(0);
+    const flakes = useMemo<FlakeData[]>(() => {
+        const arr: FlakeData[] = [];
+        const p = cfg.particles;
+        for (let i = 0; i < safeCount; i++) {
+            arr.push({
+                x: (Math.random() - 0.5) * p.spawnArea.width,
+                // 初始即铺满可见高度区间 [-9, +19]，加载第一帧就是漫天雪夜
+                y: -9 + Math.random() * (p.spawnArea.height + 6),
+                z: (Math.random() - 0.5) * p.spawnArea.depth,
+                speed: p.velocity.min + Math.random() * (p.velocity.max - p.velocity.min),
+                spin: Math.random() * Math.PI * 2,
+                spinSpeed: (Math.random() - 0.5) * p.rotation.speedRange,
+                swayFreq: p.sway.frequencyMin + Math.random() * (p.sway.frequencyMax - p.sway.frequencyMin),
+                swayPhase: Math.random() * Math.PI * 2,
+                scale: p.scale.min + Math.random() * (p.scale.max - p.scale.min),
+            });
+        }
+        return arr;
+    }, [safeCount, cfg]);
 
-  // Initialize particle data
-  const particles = useMemo(() => {
-    const { particles: pCfg } = SNOW_CONFIG;
-    const temp = [];
+    useLayoutEffect(() => {
+        if (!meshRef.current) return;
+        for (let i = 0; i < flakes.length; i++) {
+            const f = flakes[i];
+            dummy.position.set(f.x, f.y, f.z);
+            dummy.scale.setScalar(f.scale);
+            dummy.updateMatrix();
+            meshRef.current.setMatrixAt(i, dummy.matrix);
+        }
+        meshRef.current.instanceMatrix.needsUpdate = true;
+    }, [flakes, dummy]);
 
-    for (let i = 0; i < count; i++) {
-      const x = (Math.random() - 0.5) * pCfg.spawnArea.width;
-      const y = Math.random() * pCfg.spawnArea.height;
-      const z = (Math.random() - 0.5) * pCfg.spawnArea.depth;
+    useFrame((state, delta) => {
+        const mesh = meshRef.current;
+        if (!mesh || !mesh.visible) return;
+        const dt = Math.min(delta, 0.05);
+        const time = state.clock.elapsedTime;
+        const p = cfg.particles;
+        const windCfg = cfg.animation.wind;
+        const resetCfg = cfg.animation.reset;
+        const windDrift = Math.sin(time * windCfg.xFrequency) * windCfg.xAmplitude + wind * windCfg.baseForce * 0.35;
+        const camQuat = state.camera.quaternion;
 
-      temp.push({
-        position: new THREE.Vector3(x, y, z),
-        velocity: Math.random() * (pCfg.velocity.max - pCfg.velocity.min) + pCfg.velocity.min,
-        rotation: new THREE.Euler(
-          Math.random() * Math.PI,
-          Math.random() * Math.PI,
-          Math.random() * Math.PI
-        ),
-        rotSpeed: new THREE.Vector3(
-          (Math.random() - 0.5) * pCfg.rotation.speedRange,
-          (Math.random() - 0.5) * pCfg.rotation.speedRange,
-          (Math.random() - 0.5) * pCfg.rotation.speedRange
-        ),
-        sway: {
-          x: Math.random() * pCfg.sway.xRange,
-          z: Math.random() * pCfg.sway.zRange,
-          freq: Math.random() * (pCfg.sway.frequencyMax - pCfg.sway.frequencyMin) + pCfg.sway.frequencyMin,
-          offset: Math.random() * Math.PI * 2
-        },
-        scale: Math.random() * (pCfg.scale.max - pCfg.scale.min) + pCfg.scale.min
-      });
-    }
-    return temp;
-  }, [count]);
+        for (let i = 0; i < flakes.length; i++) {
+            const f = flakes[i];
+            f.y -= f.speed * speed * dt * 60;
+            const swayX = Math.sin(time * f.swayFreq + f.swayPhase) * p.sway.xRange * 4 * dt * 60;
+            f.x += (swayX + windDrift * dt * 60 * 0.25);
+            f.spin += f.spinSpeed * dt * 60;
 
-  useFrame((state) => {
-    if (!mesh.current) return;
+            if (f.y < resetCfg.yThreshold) {
+                f.y = resetCfg.respawnYMin + Math.random() * (resetCfg.respawnYMax - resetCfg.respawnYMin);
+                f.x = (Math.random() - 0.5) * p.spawnArea.width;
+                f.z = (Math.random() - 0.5) * p.spawnArea.depth;
+            }
+            // 水平环绕包裹，避免风吹偏后一侧无雪
+            if (f.x > p.spawnArea.width * 0.55) f.x -= p.spawnArea.width;
+            if (f.x < -p.spawnArea.width * 0.55) f.x += p.spawnArea.width;
 
-    // Sync background check: Stop all calculations if hidden
-    if (typeof window !== 'undefined' && window.__IS_BACKGROUND__) {
-      return;
-    }
+            // 朝向相机再绕自身法线旋转（无侧看细线）
+            dummy.position.set(f.x, f.y, f.z + SNOW_GROUP_Z);
+            dummy.quaternion.copy(camQuat);
+            dummy.rotateZ(f.spin);
+            dummy.scale.setScalar(f.scale);
+            dummy.updateMatrix();
+            mesh.setMatrixAt(i, dummy.matrix);
+        }
+        mesh.instanceMatrix.needsUpdate = true;
+    });
 
-    // PERFORMANCE: Optimized updates during morphing phase
-    frameSkipRef.current = 0;
+    if (safeCount === 0) return null;
 
+    return (
+        <instancedMesh
+            ref={meshRef}
+            args={[undefined, undefined, safeCount]}
+            frustumCulled={false}
+            raycast={() => null}
+        >
+            <planeGeometry args={[cfg.geometry.planeWidth, cfg.geometry.planeHeight]} />
+            <meshBasicMaterial
+                map={texture}
+                color="#F4F8FF"
+                transparent={cfg.material.transparent}
+                opacity={cfg.material.opacity}
+                depthWrite={cfg.material.depthWrite}
+                blending={THREE.NormalBlending}
+                toneMapped={false}
+            />
+        </instancedMesh>
+    );
+};
 
-    const { animation: aCfg, particles: pCfg } = SNOW_CONFIG;
-    const time = state.clock.getElapsedTime();
-
-    const pArr = particles;
-    const count = pArr.length;
-    for (let i = 0; i < count; i++) {
-      const particle = pArr[i];
-      // 1. Update Position (Free fall + Sway)
-      particle.position.y -= particle.velocity * speed;
-
-      // Complex sway motion (irregular)
-      const swayX = Math.sin(time * particle.sway.freq + particle.sway.offset) * particle.sway.x;
-      const swayZ = Math.cos(time * particle.sway.freq * aCfg.sway.frequencyScale + particle.sway.offset) * particle.sway.z;
-
-      // Add wind drift
-      const windForce = (Math.sin(time * aCfg.wind.timeModulation) + 0.5) * aCfg.wind.baseForce * wind * speed;
-      const windX = windForce + Math.sin(time * aCfg.wind.xFrequency) * aCfg.wind.xAmplitude * wind;
-
-      particle.position.x += (swayX + windX) * speed;
-      particle.position.z += (swayZ + windForce * aCfg.wind.zScale) * speed;
-
-      // Reset if below ground
-      if (particle.position.y < aCfg.reset.yThreshold) {
-        particle.position.y = aCfg.reset.respawnYMin + Math.random() * (aCfg.reset.respawnYMax - aCfg.reset.respawnYMin);
-        // Respawn upwind to maintain density
-        particle.position.x = (Math.random() - 0.5) * pCfg.spawnArea.width - (wind * aCfg.wind.respawnOffset);
-        particle.position.z = (Math.random() - 0.5) * pCfg.spawnArea.depth;
-
-        // Reset velocity slightly to keep it varied
-        particle.velocity = Math.random() * (pCfg.velocity.max - pCfg.velocity.min) + pCfg.velocity.min;
-      }
-
-      // 2. Update Rotation (Tumbling)
-      particle.rotation.x += particle.rotSpeed.x * speed;
-      particle.rotation.y += particle.rotSpeed.y * speed;
-      particle.rotation.z += particle.rotSpeed.z * speed;
-
-      // 3. Update Matrix
-      dummy.position.copy(particle.position);
-      dummy.rotation.copy(particle.rotation);
-      dummy.scale.set(particle.scale, particle.scale, particle.scale);
-      dummy.updateMatrix();
-
-      mesh.current.setMatrixAt(i, dummy.matrix);
-    }
-
-    mesh.current.instanceMatrix.needsUpdate = true;
-  });
-
-  const { geometry: gCfg, material: mCfg } = SNOW_CONFIG;
-
-  return (
-    <instancedMesh key={`snow-${count}`} ref={mesh} args={[undefined, undefined, count]}>
-      <planeGeometry args={[gCfg.planeWidth, gCfg.planeHeight]} />
-      <meshBasicMaterial
-        map={snowflakeTexture}
-        transparent={mCfg.transparent}
-        opacity={mCfg.opacity}
-        depthWrite={mCfg.depthWrite}
-        side={mCfg.side}
-        blending={mCfg.blending}
-      />
-    </instancedMesh>
-  );
-});
-
+export default Snow;

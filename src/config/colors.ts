@@ -1,75 +1,56 @@
 /**
  * Color Configuration
- * 颜色配置文件
- * 
- * 管理圣诞树颜色预设和静态颜色常量
+ * 圣诞树主题色板与静态配色
  */
-
 import * as THREE from 'three';
 
-/**
- * 颜色预设接口
- */
 export interface ColorPreset {
   hex: string;
   name: string;
 }
 
-/**
- * 圣诞树可选颜色方案
- * 用于 UI 颜色选择器
- */
 export const COLOR_CONFIG = {
   tree: {
     presets: [
-      { hex: '#D53F8C', name: 'Neon Pink' },
-      { hex: '#805AD5', name: 'Electric Purple' },
-      { hex: '#38B2AC', name: 'Teal Accent' },
-      { hex: '#FFD700', name: 'Gold' },
-      { hex: '#C0C0C0', name: 'Silver' },
-      { hex: '#E53E3E', name: 'Red' },
+      { hex: '#22A06B', name: '松绿暖金' },
+      { hex: '#E5A93B', name: '香槟流金' },
+      { hex: '#C92A35', name: '圣诞浆果' },
+      { hex: '#3A86C8', name: '冰蓝星夜' },
+      { hex: '#8B5CF6', name: '极光暮紫' },
+      { hex: '#E8EEF5', name: '初雪银白' },
     ] as readonly ColorPreset[],
-
-    default: '#D53F8C',
+    default: '#22A06B',
   },
 
   magicDust: {
     presets: [
-      { hex: '#845696', name: 'Purple' },
-      { hex: '#b150e4', name: 'Bright Purple' },
-      { hex: '#FFD700', name: 'Gold' },
-      { hex: '#FF69B4', name: 'Hot Pink' },
-      { hex: '#00CED1', name: 'Turquoise' },
-      { hex: '#FF6347', name: 'Tomato' },
+      { hex: '#F2C14E', name: '暖金' },
+      { hex: '#FF9F68', name: '蜜橘' },
+      { hex: '#7DD3A8', name: '薄荷绿' },
+      { hex: '#93C5FD', name: '星光蓝' },
+      { hex: '#F472B6', name: '玫瑰粉' },
+      { hex: '#FFFAF0', name: '雪白' },
     ] as readonly ColorPreset[],
-
-    default: '#845696',
+    default: '#F2C14E',
   },
 
   static: {
     white: new THREE.Color('#FFFFFF'),
-    cream: new THREE.Color('#FFF8F0'),
-    gold: new THREE.Color('#FFD700'),
-    silver: new THREE.Color('#C0C0C0'),
-    pearl: new THREE.Color('#FDEEF4'),
+    cream: new THREE.Color('#FFF3D6'),
+    gold: new THREE.Color('#F5C451'),
+    silver: new THREE.Color('#DCE5F0'),
+    pearl: new THREE.Color('#FFF7E8'),
     ukRed: new THREE.Color('#C8102E'),
     ukBlue: new THREE.Color('#012169'),
     londonRed: new THREE.Color('#CC0000'),
     corgiTan: new THREE.Color('#D4A574'),
-    // Enhanced festive colors for visual depth (TREE-04)
-    warmGold: new THREE.Color('#FFB347'),
-    deepRed: new THREE.Color('#8B0000'),
+    warmGold: new THREE.Color('#F6B93B'),
+    deepRed: new THREE.Color('#C0392B'),
   },
 } as const;
 
-/**
- * 颜色数组 (用于向后兼容) - Deprecated, prefer COLOR_CONFIG.tree.presets
- */
 export const TREE_COLORS = COLOR_CONFIG.tree.presets.map(preset => preset.hex);
 
-/**
- * 颜色名称映射 (用于向后兼容) - Deprecated
- */
 export const TREE_COLOR_NAMES = COLOR_CONFIG.tree.presets.reduce((acc, preset) => {
   acc[preset.hex] = preset.name;
   return acc;

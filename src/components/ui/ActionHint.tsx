@@ -1,10 +1,3 @@
-/**
- * ActionHint Component
- *
- * Minimalist user guidance hint with breathing animation.
- * Positioned at the corner to avoid obstructing main content.
- * Now clickable to execute the hinted action.
- */
 import React from 'react';
 import { motion, AnimatePresence } from 'framer-motion';
 import { INTERACTION_CONFIG } from '../../config';
@@ -18,75 +11,59 @@ interface ActionHintProps {
     onDoubleClick?: () => void;
 }
 
+const bodyFont = "'WDXL Lubrifont SC', 'PingFang SC', 'Microsoft YaHei', sans-serif";
+
 export const ActionHint: React.FC<ActionHintProps> = ({
     isVisible,
     text,
     subText,
     position = 'bottom-center',
     onClick,
-    onDoubleClick
+    onDoubleClick,
 }) => {
-    const { animation, breathe } = INTERACTION_CONFIG.clickPrompt;
+    const { animation } = INTERACTION_CONFIG.clickPrompt;
 
-    // Position classes based on position prop
-    const positionClasses = {
-        'bottom-left': 'left-6',
-        'bottom-right': 'right-6',
-        'bottom-center': 'left-1/2 -translate-x-1/2'
+    const positionStyle: React.CSSProperties = {
+        bottom: 'max(22px, calc(env(safe-area-inset-bottom, 0px) + 18px))',
+        ...(position === 'bottom-center'
+            ? { left: 0, right: 0, display: 'flex', justifyContent: 'center' }
+            : position === 'bottom-left'
+                ? { left: 24 }
+                : { right: 24 }),
     };
 
-    // Determine if the hint is interactive
-    const isInteractive = onClick || onDoubleClick;
+    const isInteractive = !!(onClick || onDoubleClick);
 
     return (
-        <AnimatePresence>
-            {isVisible && (
-                <motion.div
-                    className={`fixed bottom-8 z-50 select-none ${positionClasses[position]} ${isInteractive ? 'cursor-pointer' : 'pointer-events-none'}`}
-                    initial={{ opacity: 0, y: 15, scale: 0.95 }}
-                    animate={{ opacity: 1, y: 0, scale: 1 }}
-                    exit={{ opacity: 0, y: 10, scale: 0.95 }}
-                    transition={{
-                        duration: animation.fadeDuration,
-                        ease: 'easeOut'
-                    }}
-                    onClick={onClick}
-                    onDoubleClick={onDoubleClick}
-                >
+        <div className={`fixed z-50 pointer-events-none ${position === 'bottom-center' ? 'px-3' : ''}`} style={positionStyle}>
+            <AnimatePresence>
+                {isVisible && (
                     <motion.div
-                        animate={{
-                            opacity: [...breathe.opacity],
-                            scale: [...breathe.scale],
-                        }}
-                        transition={{
-                            duration: animation.breatheDuration,
-                            repeat: Infinity,
-                            ease: 'easeInOut',
-                        }}
-                        whileHover={isInteractive ? { scale: 1.05 } : undefined}
-                        whileTap={isInteractive ? { scale: 0.95 } : undefined}
+                        className={`${isInteractive ? 'pointer-events-auto cursor-pointer' : ''} select-none`}
+                        initial={{ opacity: 0, y: 10 }}
+                        animate={{ opacity: 1, y: 0 }}
+                        exit={{ opacity: 0, y: 6 }}
+                        transition={{ duration: animation.fadeDuration || 0.35, ease: 'easeOut' }}
+                        onClick={onClick}
+                        onDoubleClick={onDoubleClick}
                     >
-                        {/* Main text container with both English and Chinese */}
-                        <div className={`px-5 py-2.5 rounded-full bg-black/30 backdrop-blur-sm border border-white/10 transition-all duration-200 ${isInteractive ? 'hover:bg-black/40 hover:border-white/20' : ''}`}>
-                            <div className="flex flex-col items-center gap-0.5">
-                                {/* English text */}
-                                <p className="text-sm md:text-base text-white/90 font-medium text-center whitespace-nowrap tracking-wide">
+                        <div className="rounded-full border border-[#F5C451]/30 bg-[#0A1526]/78 px-4 py-2 shadow-[0_10px_30px_rgba(0,0,0,0.45)] backdrop-blur-md transition-colors duration-200 hover:border-[#F5C451]/55">
+                            <div className="flex flex-col items-center gap-0.5 text-center whitespace-nowrap">
+                                <p className="text-[13px] sm:text-sm text-[#FFF3D6] tracking-wider" style={{ fontFamily: bodyFont }}>
                                     {text}
                                 </p>
-                                {/* Chinese text - if provided */}
                                 {subText && (
-                                    <p className="text-xs text-white/50 text-center">
+                                    <p className="text-[11px] text-[#F5C451]/80 tracking-wide" style={{ fontFamily: bodyFont }}>
                                         {subText}
                                     </p>
                                 )}
                             </div>
                         </div>
                     </motion.div>
-                </motion.div>
-            )}
-        </AnimatePresence>
+                )}
+            </AnimatePresence>
+        </div>
     );
 };
 
 export default ActionHint;
-

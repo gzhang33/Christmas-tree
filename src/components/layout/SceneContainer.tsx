@@ -1,6 +1,7 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { Canvas, useThree } from '@react-three/fiber';
+import { Canvas, useThree, useFrame } from '@react-three/fiber';
 import * as THREE from 'three';
+import { Environment, Lightformer, Stars } from '@react-three/drei';
 import { Experience } from '../canvas/Experience';
 import { Snow } from '../canvas/Snow';
 import { CinematicEffects } from '../canvas/CinematicEffects';
@@ -9,18 +10,14 @@ import { SnowFloor } from '../canvas/SnowFloor';
 import { ShaderWarmup } from '../canvas/ShaderWarmup';
 import { UniversalParticleSystemComponent } from '../canvas/UniversalParticleSystem';
 import { ScatterText3D } from '../canvas/ScatterText3D';
-import { PARTICLE_CONFIG } from '../../config/particles';
-import { LANDING_CONFIG } from '../../config/landing';
 import { usePerformanceMonitor, PerformanceData } from '../canvas/PerformanceMonitor';
 import { UIState, AppConfig } from '../../types';
 import { useStore } from '../../store/useStore';
 import { CAMERA_CONFIG, SCENE_CONFIG } from '../../config';
 import { getResponsiveValue } from '../../utils/responsiveUtils';
-import { useFrame } from '@react-three/fiber';
-import { Environment, Stars } from '@react-three/drei';
 import { ErrorBoundary } from '../utils/ErrorBoundary';
 import { GiftBoxes } from '../canvas/GiftBoxes';
-
+import { LANDING_CONFIG } from '../../config/landing';
 
 interface SceneContainerProps {
     uiState: UIState;
@@ -29,163 +26,97 @@ interface SceneContainerProps {
     onPerformanceUpdate: (data: Partial<PerformanceData>) => void;
 }
 
-// Performance monitor wrapper component internal to SceneContainer
 const PerformanceMonitorWrapper: React.FC<{
     particleCount: number;
     onUpdate: (data: Partial<PerformanceData>) => void;
 }> = ({ particleCount, onUpdate }) => {
     const { TrackerComponent, updateData } = usePerformanceMonitor();
-
-    // Store the latest onUpdate callback in a ref to avoid re-running the effect
-    // when the parent recreates the callback function
     const onUpdateRef = useRef(onUpdate);
 
-    // Keep the ref updated with the latest callback
-    useEffect(() => {
-        onUpdateRef.current = onUpdate;
-    }, [onUpdate]);
+    useEffect(() => { onUpdateRef.current = onUpdate; }, [onUpdate]);
+    useEffect(() => { onUpdateRef.current({ particleCount }); }, [particleCount]);
 
-    // Only depend on particleCount, use the ref for the callback
-    useEffect(() => {
-        onUpdateRef.current({ particleCount });
-    }, [particleCount]);
-
-    return <TrackerComponent onUpdate={(data) => {
-        updateData(data);
-        onUpdateRef.current({ ...data, particleCount });
-    }} />;
+    return (
+        <TrackerComponent
+            onUpdate={(data) => {
+                updateData(data);
+                onUpdateRef.current({ ...data, particleCount });
+            }}
+        />
+    );
 };
 
 /**
- * Dynamic DPR Controller
- * 
- * Dynamically adjusts device pixel ratio during morphing-in phase to reduce GPU load.
- * Reduces rendering resolution temporarily during heavy animation phases.
+ * DynamicDPRController
+ * - 走 R3F 原生 setDpr（同步 EffectComposer 渲染目标尺寸），绝不绕过 setPixelRatio 导致 composer 与画布失配
+ * - 稳态桌面 min(devicePixelRatio, 1.5) 保证画面锐利（基线卡在 0.9 导致 1296×810 模糊），移动 1.0
+ * - 形变过渡期间最多降到 1.0（不低于 1.0），且只在目标值变化时 setDpr
  */
 const DynamicDPRController: React.FC = () => {
-    const { gl } = useThree();
-    const landingPhase = useStore((state) => state.landingPhase);
-    const treeMorphState = useStore((state) => state.treeMorphState);
-    const treeProgress = useStore((state) => state.treeProgress);
+    const { setDpr } = useThree();
+    const landingPhase = useStore((s) => s.landingPhase);
     const isMobile = typeof window !== 'undefined' && window.innerWidth < 768;
 
-    const textParticlePhase = useStore((state) => state.textParticlePhase);
+    const steadyDPR = isMobile ? 1 : Math.min(window.devicePixelRatio || 1, 1.5);
+    const targetDPR = landingPhase === 'morphing' ? Math.min(steadyDPR, 1) : steadyDPR;
 
-    // PERFORMANCE: Drop DPR early when text starts dispersing to prepare for the heavy morphing phase
-    const isTextDispersing = textParticlePhase === 'dispersing' || textParticlePhase === 'reforming';
-    const isTreeMorphingIn = landingPhase === 'morphing' && treeMorphState === 'morphing-in' && treeProgress > 0.1;
-
-    const isHeavyPhase = isTextDispersing || isTreeMorphingIn;
-    const targetDPR = isHeavyPhase ? (isMobile ? 0.8 : 0.9) : (isMobile ? 1.0 : 1.5);
-
-    const currentDPRRef = useRef(gl.getPixelRatio());
-
-    // PERFORMANCE FIX: Delay DPR jump to avoid colliding with animation start peak
-    const framesSinceTargetChangeRef = useRef(0);
-    const prevTargetDPRRef = useRef(targetDPR);
-
-    useFrame(() => {
-        if (targetDPR !== prevTargetDPRRef.current) {
-            framesSinceTargetChangeRef.current = 0;
-            // CRITICAL PERF: Jump DPR immediately on the very first frame of a target change
-            // This aligns the resolution switch with the phase transition, making it less noticeable.
-            gl.setPixelRatio(targetDPR);
-            currentDPRRef.current = targetDPR;
-            prevTargetDPRRef.current = targetDPR;
-            if (PARTICLE_CONFIG.performance.enableDebugLogs) console.log(`[DPR] Immediate jump to ${targetDPR}`);
-            return;
-        }
-        framesSinceTargetChangeRef.current++;
-
-        const currentDPR = gl.getPixelRatio();
-        if (Math.abs(currentDPR - targetDPR) > 0.01) {
-            // For subsequent corrections (if any), keep the delay
-            if (framesSinceTargetChangeRef.current < 15) return;
-            gl.setPixelRatio(targetDPR);
-            currentDPRRef.current = targetDPR;
-        }
-    });
-
+    useEffect(() => {
+        setDpr(targetDPR);
+    }, [targetDPR, setDpr]);
 
     return null;
 };
 
-/**
- * FrameloopController
- * 
- * Drives the render loop when frameloop="demand".
- * Continuously calls invalidate() to request new frames,
- * but stops when isAppInBackground=true to release GPU resources.
- * 
- * When returning from background, useFrame won't run (no frames requested),
- * so we use a useEffect to call invalidate() once to kickstart the loop.
- */
 const FrameloopController: React.FC = () => {
-    const isAppInBackgroundStore = useStore((state) => state.isAppInBackground);
+    const isAppInBackgroundStore = useStore((s) => s.isAppInBackground);
     const { invalidate } = useThree();
 
-    // Combined foreground check: Use global flag for immediate response + store for React reactivity
-    const isActuallyHidden = () => {
-        return (typeof window !== 'undefined' && window.__IS_BACKGROUND__) || isAppInBackgroundStore;
-    };
-
-    // Kickstart frameloop when returning from background
     useEffect(() => {
-        if (!isActuallyHidden()) {
-            invalidate();
-        }
+        if (!window.__IS_BACKGROUND__ && !isAppInBackgroundStore) invalidate();
     }, [isAppInBackgroundStore, invalidate]);
 
     useFrame(() => {
-        // Only request next frame if app is in foreground
-        if (!isActuallyHidden()) {
-            invalidate();
-        }
+        if (!window.__IS_BACKGROUND__ && !isAppInBackgroundStore) invalidate();
     });
 
     return null;
 };
 
 /**
- * Handles consistent lighting and environment across all phases
+ * SceneEnvironment - 100% 本地程序化光照与反射（零外部 HDRI 下载）
+ * - Lightformer 烘焙一张 64px 立方环境贴图：给 GLB 礼盒与金属装饰温润的暖金/月光反射
+ * - 星空 Stars 与三盏冷暖柔光 + 树心暖金点光
  */
 const SceneEnvironment: React.FC = () => {
-    const ambientRef = useRef<THREE.AmbientLight>(null);
-    const mainSpotRef = useRef<THREE.SpotLight>(null);
-    const fillSpotRef = useRef<THREE.SpotLight>(null);
+    const keyLightRef = useRef<THREE.DirectionalLight>(null);
 
-    const hoveredPhotoInstanceId = useStore((state) => state.hoveredPhotoInstanceId);
-
-    // Light dimming effect on hover
-    useFrame((state, delta) => {
-        const isHovered = hoveredPhotoInstanceId !== null;
-        const targetFactor = isHovered
-            ? SCENE_CONFIG.lighting.dimming.targetFactorHovered
-            : SCENE_CONFIG.lighting.dimming.targetFactorNormal;
-
-        const lerpSpeed = SCENE_CONFIG.lighting.dimming.lerpSpeed * delta;
-
-        if (ambientRef.current) {
-            ambientRef.current.intensity = THREE.MathUtils.lerp(
-                ambientRef.current.intensity, SCENE_CONFIG.lighting.ambient.intensity * targetFactor, lerpSpeed
-            );
-        }
-        if (mainSpotRef.current) {
-            mainSpotRef.current.intensity = THREE.MathUtils.lerp(
-                mainSpotRef.current.intensity, SCENE_CONFIG.lighting.mainSpot.intensity * targetFactor, lerpSpeed
-            );
-        }
-        if (fillSpotRef.current) {
-            fillSpotRef.current.intensity = THREE.MathUtils.lerp(
-                fillSpotRef.current.intensity, SCENE_CONFIG.lighting.fillSpot.intensity * targetFactor, lerpSpeed
+    useFrame((_, delta) => {
+        const st = useStore.getState();
+        const hovered = st.hoveredPhotoInstanceId !== null || !!st.playingVideoInHover;
+        const factor = hovered ? 0.62 : 1.0;
+        if (keyLightRef.current) {
+            keyLightRef.current.intensity = THREE.MathUtils.lerp(
+                keyLightRef.current.intensity,
+                SCENE_CONFIG.lighting.mainSpot.intensity * factor,
+                1 - Math.exp(-4 * delta)
             );
         }
     });
 
     return (
         <>
-            {/* Environment & Stars */}
-            <Environment preset={SCENE_CONFIG.environment.preset} />
+            <ambientLight intensity={0.8} color="#DCE8FF" />
+            <directionalLight ref={keyLightRef} position={[8, 18, 12]} intensity={1.4} color="#FFE8C2" />
+            <directionalLight position={[-10, 10, 8]} intensity={0.85} color="#BFD9FF" />
+            <pointLight position={[0, 1.2, 3.2]} intensity={14} distance={24} decay={2} color="#FFBE55" />
+
+            <Environment resolution={64} frames={1}>
+                <Lightformer form="rect" intensity={2.2} color="#FFE3B0" position={[6, 10, 8]} scale={[8, 8, 1]} />
+                <Lightformer form="rect" intensity={1.4} color="#C9DEFF" position={[-8, 6, -6]} scale={[10, 10, 1]} />
+                <Lightformer form="ring" intensity={1.6} color="#FFF1D0" position={[0, 14, 4]} scale={[6, 6, 1]} />
+                <Lightformer form="rect" intensity={1.0} color="#FFCF7A" position={[0, -6, 10]} scale={[12, 3, 1]} />
+            </Environment>
+
             <Stars
                 radius={SCENE_CONFIG.environment.stars.radius}
                 depth={SCENE_CONFIG.environment.stars.depth}
@@ -195,34 +126,6 @@ const SceneEnvironment: React.FC = () => {
                 fade={SCENE_CONFIG.environment.stars.fade}
                 speed={SCENE_CONFIG.environment.stars.speed}
             />
-
-            {/* Lights */}
-            <ambientLight
-                ref={ambientRef}
-                intensity={SCENE_CONFIG.lighting.ambient.intensity}
-                color={SCENE_CONFIG.lighting.ambient.color}
-            />
-            <spotLight
-                ref={mainSpotRef}
-                position={SCENE_CONFIG.lighting.mainSpot.position}
-                intensity={SCENE_CONFIG.lighting.mainSpot.intensity}
-                color={SCENE_CONFIG.lighting.mainSpot.color}
-                angle={SCENE_CONFIG.lighting.mainSpot.angle}
-                penumbra={SCENE_CONFIG.lighting.mainSpot.penumbra}
-                decay={SCENE_CONFIG.lighting.mainSpot.decay}
-                distance={SCENE_CONFIG.lighting.mainSpot.distance}
-                castShadow={false}
-            />
-            <spotLight
-                ref={fillSpotRef}
-                position={SCENE_CONFIG.lighting.fillSpot.position}
-                intensity={SCENE_CONFIG.lighting.fillSpot.intensity}
-                color={SCENE_CONFIG.lighting.fillSpot.color}
-                angle={SCENE_CONFIG.lighting.fillSpot.angle}
-                penumbra={SCENE_CONFIG.lighting.fillSpot.penumbra}
-                decay={SCENE_CONFIG.lighting.fillSpot.decay}
-                distance={SCENE_CONFIG.lighting.fillSpot.distance}
-            />
         </>
     );
 };
@@ -231,28 +134,28 @@ export const SceneContainer: React.FC<SceneContainerProps> = React.memo(({
     uiState,
     config,
     estimatedParticleCount,
-    onPerformanceUpdate
+    onPerformanceUpdate,
 }) => {
-    const landingPhase = useStore((state) => state.landingPhase);
-    const userName = useStore((state) => state.userName);
+    const landingPhase = useStore((s) => s.landingPhase);
+    const userName = useStore((s) => s.userName);
+    const lastMissClickRef = useRef(0);
 
-    // Responsive title detection based on breakpoint
     const [isMobile, setIsMobile] = useState(() =>
         typeof window !== 'undefined' && window.innerWidth < LANDING_CONFIG.title.breakpoints.mobile
     );
 
     useEffect(() => {
-        const handleResize = () => {
-            setIsMobile(window.innerWidth < LANDING_CONFIG.title.breakpoints.mobile);
-        };
-        window.addEventListener('resize', handleResize);
-        return () => window.removeEventListener('resize', handleResize);
+        const onResize = () => setIsMobile(window.innerWidth < LANDING_CONFIG.title.breakpoints.mobile);
+        window.addEventListener('resize', onResize);
+        return () => window.removeEventListener('resize', onResize);
     }, []);
 
-    // Responsive title: array for mobile (two lines), string for desktop (single line)
     const responsiveTitle = isMobile
         ? LANDING_CONFIG.textParticle.text.compact
         : LANDING_CONFIG.textParticle.text.normal;
+
+    const showTreeWorld = landingPhase === 'text' || landingPhase === 'morphing' || landingPhase === 'tree';
+    const showGround = landingPhase === 'morphing' || landingPhase === 'tree';
 
     return (
         <div className="absolute inset-0 z-40">
@@ -260,123 +163,86 @@ export const SceneContainer: React.FC<SceneContainerProps> = React.memo(({
                 <Canvas
                     camera={{
                         position: getResponsiveValue(CAMERA_CONFIG.default.position) as [number, number, number],
-                        fov: CAMERA_CONFIG.default.fov
+                        fov: CAMERA_CONFIG.default.fov,
+                        near: 0.1,
+                        far: 240,
                     }}
-                    dpr={isMobile ? 1 : [1, 1.5]} // Performance: Lock to 1.0 on mobile to avoid rendering excessive pixels on high-DPI screens
-                    frameloop="demand" // Render on-demand; FrameloopController calls invalidate() every frame unless in background
+                    dpr={isMobile ? 1 : Math.min(typeof window !== 'undefined' ? window.devicePixelRatio || 1 : 1, 1.5)}
+                    frameloop="demand"
                     gl={{
-                        antialias: false, // Performance: Disable MSAA if not critical (Bloom smooths edges)
-                        toneMappingExposure: 1.08,
+                        antialias: false,
+                        toneMapping: THREE.ACESFilmicToneMapping,
+                        toneMappingExposure: 1.06,
                         alpha: false,
                         powerPreference: 'high-performance',
                         stencil: false,
-                        depth: true
+                        depth: true,
                     }}
-                    onCreated={({ scene }) => {
-                        scene.background = new THREE.Color('#030002');
-                    }}
-                    onPointerMissed={() => {
-                        // Clear active photo and hover preview when clicking outside any object
-                        const {
-                            setActivePhoto,
-                            setHoveredPhoto,
-                            setPlayingVideoInHover,
-                            isExploded,
-                            isResetLocked,
-                            resetExplosion
-                        } = useStore.getState();
-
-                        // Global Double-tap detection: Uses shared timestamp with TreeParticles
-                        // Allows double-taps where first tap lands on particles and second on background
-                        const now = Date.now();
-                        const lastClick = (window as any)._lastGlobalClick || 0;
-
-                        // Increased threshold for iOS compatibility (300ms touch delay + margin)
-                        const isTouch = 'ontouchstart' in window || navigator.maxTouchPoints > 0;
-                        const doubleTapThreshold = isTouch ? 600 : 400;
-
-                        (window as any)._lastGlobalClick = now;
-
-                        if (now - lastClick < doubleTapThreshold) {
-                            // Only reset if exploded AND not already resetting (prevents jank)
-                            if (isExploded && !isResetLocked) {
-                                if (PARTICLE_CONFIG.performance.enableDebugLogs) console.log('[SceneContainer] Background double-tap detected - Restoring tree');
-                                resetExplosion();
-                            }
+                    onPointerMissed={(e) => {
+                        const st = useStore.getState();
+                        const now = performance.now();
+                        // 双击背景还原（忽略双击回放中途或锁定状态）
+                        if (st.isExploded && !st.isResetLocked && now - lastMissClickRef.current < 450) {
+                            lastMissClickRef.current = 0;
+                            st.resetExplosion();
+                            document.body.style.cursor = 'auto';
+                        } else {
+                            lastMissClickRef.current = now;
                         }
-
-                        setActivePhoto(null);
-                        setHoveredPhoto(null);
-                        setPlayingVideoInHover(null);
+                        st.setActivePhoto(null);
+                        st.setHoveredPhoto(null);
+                        st.setPlayingVideoInHover(null);
+                        // 单击空白也可退出无视频照片的特写，复位锁定交给 CameraController 归还
+                        void e;
                     }}
                 >
-                    {/* Dynamic DPR Controller - Adjusts pixel ratio during morphing-in */}
-                    <DynamicDPRController />
+                    <color attach="background" args={['#060B16']} />
+                    <fog attach="fog" args={['#060B16', 48, 150]} />
 
-                    {/* Global Environment & Lighting - Persistent across phases */}
+                    <DynamicDPRController />
                     <SceneEnvironment />
 
-                    {/* Snow - shown in all phases */}
                     <Snow
                         count={Math.max(0, Math.floor(config.snowDensity || 0))}
                         speed={config.snowSpeed}
                         wind={config.windStrength}
                     />
 
-                    {/* Universal Particle System - Permanent background element
-                        PRE-LOADED from input phase (hidden) to eliminate black screen transition.
-                        Handles text intro → dispersion → dust loop as seamless animation. */}
-                    {(landingPhase === 'input' || landingPhase === 'entrance' || landingPhase === 'text' || landingPhase === 'morphing' || landingPhase === 'tree') && (
+                    <React.Suspense fallback={null}>
+                        <UniversalParticleSystemComponent title={responsiveTitle} username={userName || ''} />
+                    </React.Suspense>
+
+                    {/* 礼盒从 'text' 阶段后台预加载（内部 scale=0 不可见），'morphing' 时随树成形而升起 */}
+                    {showTreeWorld && (
                         <React.Suspense fallback={null}>
-                            <UniversalParticleSystemComponent
-                                title={responsiveTitle}
-                                username={userName || 'Friend'}
-                            />
+                            <GiftBoxes />
                         </React.Suspense>
                     )}
-
-                    {/* Persistent Environment Elements (Floor + GiftBoxes) - Pre-loaded from input phase */}
-                    {/* Rendered from input onwards to ensure all resources are loaded immediately */}
-                    {/* GiftBoxes visible at 100% from start, Floor animates opacity */}
-                    {(landingPhase === 'input' || landingPhase === 'entrance' || landingPhase === 'text' || landingPhase === 'morphing' || landingPhase === 'tree') && (
+                    {showGround && (
                         <>
                             <Floor />
-                            {/* Layered accumulated snow on top of the reflective floor */}
-                            <SnowFloor count={3000} opacity={0.3} />
-                            {/* Gift Boxes - GLB models loaded and displayed immediately */}
-                            <GiftBoxes />
+                            <SnowFloor count={1000} opacity={0.22} />
                         </>
                     )}
 
-                    {/* Tree Experience - Grouped in Suspense for synchronized loading */}
-                    {(landingPhase === 'text' || landingPhase === 'morphing' || landingPhase === 'tree') && (
+                    {/* 'text' 阶段预挂载树体以预编译 shader 与上传顶点缓冲（visible=false, uGlobalAlpha=0） */}
+                    {showTreeWorld && (
                         <React.Suspense fallback={null}>
                             <Experience
                                 uiState={uiState}
-                                visible={landingPhase === 'tree' || landingPhase === 'morphing'}
+                                visible={landingPhase === 'morphing' || landingPhase === 'tree'}
                             />
-                            {/* Shader Warmup - MUST be inside Suspense, after shader-using components */}
                             <ShaderWarmup />
                         </React.Suspense>
                     )}
 
-                    {/* 3D Scattered Text - Pre-mounted from text phase for font warmup
-                        Mobile Optimization: Font glyphs are loaded and GPU-uploaded during text phase (opacity:0)
-                        so they're ready when morphing triggers, preventing jank during title→dust transition */}
-                    {(landingPhase === 'text' || landingPhase === 'morphing' || landingPhase === 'tree') && (
-                        <ScatterText3D />
-                    )}
+                    <ScatterText3D />
 
-                    {/* Performance Tracker */}
                     <PerformanceMonitorWrapper
                         particleCount={estimatedParticleCount}
                         onUpdate={onPerformanceUpdate}
                     />
-
-                    {/* Frameloop Controller - Drives render loop, pauses in background */}
                     <FrameloopController />
-
-                    {/* Consolidated Post-Processing Effects */}
                     <CinematicEffects />
                 </Canvas>
             </ErrorBoundary>

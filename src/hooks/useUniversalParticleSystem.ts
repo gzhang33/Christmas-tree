@@ -1,155 +1,94 @@
 /**
  * useUniversalParticleSystem Hook
- * 
- * Generates unified particle attributes for the Universal Particle System.
- * Handles both text sampling and spiral parameter calculation.
- * 
- * Output: BufferGeometry attributes for positions, colors, random seeds, spiralT, etc.
+ * 采样本地自托管 "Mountains of Christmas" 字体生成文字粒子，并为其分配树外光环螺旋参数。
  */
-
-import { useMemo, useRef } from 'react';
+import { useMemo, useRef, useState, useEffect } from 'react';
 import * as THREE from 'three';
 import { useThree } from '@react-three/fiber';
 import { LANDING_CONFIG } from '../config/landing';
 import { PARTICLE_CONFIG } from '../config/particles';
-import { useStore } from '../store/useStore';
 import { getResponsiveValue } from '../utils/responsiveUtils';
 
 interface TextParticleData {
     positions: Float32Array;
     spiralT: Float32Array;
     randoms: Float32Array;
-    colors: Float32Array;
-    sizes: Float32Array;
-    flickerPhases: Float32Array;
-    types: Float32Array; // 1.0 = text particle, 0.0 = pure dust particle
     count: number;
 }
 
-
 interface UniversalParticleSystemConfig {
     title: string | readonly string[];
-    username: string;
+    username?: string;
     dustColors?: readonly string[];
     lineSpacing?: number;
 }
 
-/**
- * Sample text pixels using OffscreenCanvas and generate particle positions
- * PERF: Pre-allocates arrays and uses typed arrays directly to reduce memory churn
- */
+const mulberry32 = (seed: number) => {
+    let t = seed >>> 0;
+    return () => {
+        t += 0x6D2B79F5;
+        let r = Math.imul(t ^ (t >>> 15), 1 | t);
+        r ^= r + Math.imul(r ^ (r >>> 7), 61 | r);
+        return ((r ^ (r >>> 14)) >>> 0) / 4294967296;
+    };
+};
+
 function generateTextParticles(
     text: string,
     fontSize: number,
     fontFamily: string,
     density: number,
     worldWidth: number,
-    yOffset: number
+    yOffset: number,
+    rand: () => number
 ): TextParticleData {
-    // Create offscreen canvas for text sampling
     const canvas = new OffscreenCanvas(1024, 256);
     const ctx = canvas.getContext('2d');
+    if (!ctx) return { positions: new Float32Array(0), spiralT: new Float32Array(0), randoms: new Float32Array(0), count: 0 };
 
-    if (!ctx) {
-        console.warn('[UniversalParticleSystem] Failed to get 2D context');
-        return {
-            positions: new Float32Array(0),
-            spiralT: new Float32Array(0),
-            randoms: new Float32Array(0),
-            colors: new Float32Array(0),
-            sizes: new Float32Array(0),
-            flickerPhases: new Float32Array(0),
-            types: new Float32Array(0),
-            count: 0
-        };
-    }
-
-    // Setup text rendering
-    ctx.font = `${fontSize}px ${fontFamily}`;
-    ctx.textAlign = 'center';
-    ctx.textBaseline = 'middle';
-    ctx.fillStyle = 'white';
-
-    // Measure text
+    ctx.font = `700 ${fontSize}px ${fontFamily}`;
     const metrics = ctx.measureText(text);
-    const textWidth = metrics.width;
-    const textHeight = fontSize * 1.2;
-
-    // Resize canvas to fit text
-    const canvasWidth = Math.ceil(textWidth + 20);
-    const canvasHeight = Math.ceil(textHeight + 20);
+    const textWidth = Math.max(1, metrics.width);
+    const canvasWidth = Math.ceil(textWidth + 24);
+    const canvasHeight = Math.ceil(fontSize * 1.3 + 20);
     canvas.width = canvasWidth;
     canvas.height = canvasHeight;
 
-    // Re-setup after resize
-    ctx.font = `${fontSize}px ${fontFamily}`;
+    ctx.font = `700 ${fontSize}px ${fontFamily}`;
     ctx.textAlign = 'center';
     ctx.textBaseline = 'middle';
     ctx.fillStyle = 'white';
-
-    // Draw text
     ctx.fillText(text, canvasWidth / 2, canvasHeight / 2);
 
-    // Sample pixels
-    const imageData = ctx.getImageData(0, 0, canvasWidth, canvasHeight);
-    const pixels = imageData.data;
-
-    // PERF: First pass - count particles
+    const pixels = ctx.getImageData(0, 0, canvasWidth, canvasHeight).data;
     let particleCount = 0;
     for (let y = 0; y < canvasHeight; y += density) {
         for (let x = 0; x < canvasWidth; x += density) {
-            const i = (y * canvasWidth + x) * 4;
-            if (pixels[i + 3] > 128) {
-                particleCount++;
-            }
+            if (pixels[(y * canvasWidth + x) * 4 + 3] > 128) particleCount++;
         }
     }
 
-    // PERF: Pre-allocate typed arrays with exact size
     const positions = new Float32Array(particleCount * 3);
     const spiralT = new Float32Array(particleCount);
     const randoms = new Float32Array(particleCount);
+    const scale = worldWidth / canvasWidth;
 
-    // Second pass - fill arrays
     let idx = 0;
     for (let y = 0; y < canvasHeight; y += density) {
         for (let x = 0; x < canvasWidth; x += density) {
-            const i = (y * canvasWidth + x) * 4;
-            if (pixels[i + 3] > 128) {
-                // Convert canvas coords to world coords
-                const worldX = ((x / canvasWidth) - 0.5) * worldWidth;
-                const worldY = ((0.5 - y / canvasHeight) * (worldWidth * canvasHeight / canvasWidth)) + yOffset;
-
-                positions[idx * 3] = worldX;
-                positions[idx * 3 + 1] = worldY;
-                positions[idx * 3 + 2] = 0; // worldZ
-
-                spiralT[idx] = Math.random();
-                randoms[idx] = Math.random();
+            if (pixels[(y * canvasWidth + x) * 4 + 3] > 128) {
+                positions[idx * 3] = ((x / canvasWidth) - 0.5) * worldWidth;
+                positions[idx * 3 + 1] = ((0.5 - y / canvasHeight) * canvasHeight * scale) + yOffset;
+                positions[idx * 3 + 2] = 0;
+                spiralT[idx] = rand();
+                randoms[idx] = rand();
                 idx++;
             }
         }
     }
-
-    const types = new Float32Array(particleCount).fill(1.0);
-
-    return {
-        positions,
-        spiralT,
-        randoms,
-        colors: new Float32Array(particleCount * 3),
-        sizes: new Float32Array(particleCount),
-        flickerPhases: new Float32Array(particleCount),
-        types,
-        count: particleCount,
-    };
+    return { positions, spiralT, randoms, count: particleCount };
 }
 
-/**
- * Generate particles for multi-line text (array of strings)
- * Each line is rendered vertically stacked with proper spacing
- * PERF: Uses two-pass approach to pre-allocate arrays
- */
 function generateMultilineTextParticles(
     lines: string[],
     fontSize: number,
@@ -157,301 +96,155 @@ function generateMultilineTextParticles(
     density: number,
     worldWidth: number,
     yOffset: number,
-    lineSpacing: number = 1.4
+    lineSpacing: number,
+    rand: () => number
 ): TextParticleData {
     if (lines.length === 0) {
-        return {
-            positions: new Float32Array(0),
-            spiralT: new Float32Array(0),
-            randoms: new Float32Array(0),
-            colors: new Float32Array(0),
-            sizes: new Float32Array(0),
-            flickerPhases: new Float32Array(0),
-            types: new Float32Array(0),
-            count: 0
-        };
+        return { positions: new Float32Array(0), spiralT: new Float32Array(0), randoms: new Float32Array(0), count: 0 };
     }
 
-    // 1. Measure all lines to find the widest one for consistent scaling
     const tempCanvas = new OffscreenCanvas(1024, 256);
-    const tempCtx = tempCanvas.getContext('2d');
-    if (!tempCtx) return { count: 0 } as any;
-
-    tempCtx.font = `${fontSize}px ${fontFamily}`;
-
-    // Store metrics for each line
-    const lineMetrics = lines.map(line => {
-        const measured = tempCtx.measureText(line);
-        const width = Math.ceil(measured.width + 20);
-        const height = Math.ceil(fontSize * 1.2 + 20);
-        return { text: line, width, height };
-    });
+    const tempCtx = tempCanvas.getContext('2d')!;
+    tempCtx.font = `700 ${fontSize}px ${fontFamily}`;
+    const lineMetrics = lines.map(line => ({
+        text: line,
+        width: Math.ceil(Math.max(1, tempCtx.measureText(line).width) + 24),
+        height: Math.ceil(fontSize * 1.25 + 16),
+    }));
 
     const maxLineWidth = Math.max(...lineMetrics.map(m => m.width));
-
-    // Calculate global scale: how many World Units per Pixel
     const pixelToWorldScale = worldWidth / maxLineWidth;
-    const worldLineHeight = (fontSize * 1.2) * pixelToWorldScale;
-    const worldLineSpacing = worldLineHeight * lineSpacing;
-    const totalWorldHeight = (lines.length - 1) * worldLineSpacing;
-    const topY = yOffset + (totalWorldHeight / 2);
+    const worldLineSpacing = fontSize * 1.25 * pixelToWorldScale * lineSpacing;
+    const topY = yOffset + ((lines.length - 1) * worldLineSpacing) / 2;
 
-    // PERF: Two-pass approach
-    // Pass 1: Count total particles across all lines
-    type LinePixelData = { pixels: Uint8ClampedArray; width: number; height: number; lineWorldWidth: number; lineWorldY: number };
-    const lineDataCache: LinePixelData[] = [];
-    let totalParticleCount = 0;
-
-    lineMetrics.forEach((metrics, lineIndex) => {
-        const canvas = new OffscreenCanvas(metrics.width, metrics.height);
-        const ctx = canvas.getContext('2d');
-        if (!ctx) return;
-
-        ctx.font = `${fontSize}px ${fontFamily}`;
+    const cache: Array<{ pixels: Uint8ClampedArray; width: number; height: number; worldW: number; worldY: number }> = [];
+    let total = 0;
+    lineMetrics.forEach((m, i) => {
+        const c = new OffscreenCanvas(m.width, m.height);
+        const ctx = c.getContext('2d')!;
+        ctx.font = `700 ${fontSize}px ${fontFamily}`;
         ctx.textAlign = 'center';
         ctx.textBaseline = 'middle';
         ctx.fillStyle = 'white';
-        ctx.fillText(metrics.text, metrics.width / 2, metrics.height / 2);
-
-        const imageData = ctx.getImageData(0, 0, metrics.width, metrics.height);
-        const lineWorldY = topY - (lineIndex * worldLineSpacing);
-        const lineWorldWidth = metrics.width * pixelToWorldScale;
-
-        // Count particles for this line
-        let lineCount = 0;
-        for (let y = 0; y < metrics.height; y += density) {
-            for (let x = 0; x < metrics.width; x += density) {
-                const i = (y * metrics.width + x) * 4;
-                if (imageData.data[i + 3] > 128) {
-                    lineCount++;
-                }
+        ctx.fillText(m.text, m.width / 2, m.height / 2);
+        const img = ctx.getImageData(0, 0, m.width, m.height);
+        for (let y = 0; y < m.height; y += density) {
+            for (let x = 0; x < m.width; x += density) {
+                if (img.data[(y * m.width + x) * 4 + 3] > 128) total++;
             }
         }
-        totalParticleCount += lineCount;
-
-        lineDataCache.push({
-            pixels: imageData.data,
-            width: metrics.width,
-            height: metrics.height,
-            lineWorldWidth,
-            lineWorldY
+        cache.push({
+            pixels: img.data,
+            width: m.width,
+            height: m.height,
+            worldW: m.width * pixelToWorldScale,
+            worldY: topY - i * worldLineSpacing,
         });
     });
 
-    // Pass 2: Pre-allocate and fill arrays
-    const positions = new Float32Array(totalParticleCount * 3);
-    const spiralT = new Float32Array(totalParticleCount);
-    const randoms = new Float32Array(totalParticleCount);
-
+    const positions = new Float32Array(total * 3);
+    const spiralT = new Float32Array(total);
+    const randoms = new Float32Array(total);
     let idx = 0;
-    lineDataCache.forEach((lineData) => {
-        const { pixels, width, height, lineWorldWidth, lineWorldY } = lineData;
-
-        for (let y = 0; y < height; y += density) {
-            for (let x = 0; x < width; x += density) {
-                const i = (y * width + x) * 4;
-                if (pixels[i + 3] > 128) {
-                    const worldX = ((x / width) - 0.5) * lineWorldWidth;
-                    const localY = (0.5 - y / height) * (height * pixelToWorldScale);
-                    const worldY = lineWorldY + localY;
-
-                    positions[idx * 3] = worldX;
-                    positions[idx * 3 + 1] = worldY;
+    for (const line of cache) {
+        for (let y = 0; y < line.height; y += density) {
+            for (let x = 0; x < line.width; x += density) {
+                if (line.pixels[(y * line.width + x) * 4 + 3] > 128) {
+                    positions[idx * 3] = ((x / line.width) - 0.5) * line.worldW;
+                    positions[idx * 3 + 1] = line.worldY + (0.5 - y / line.height) * (line.height * pixelToWorldScale);
                     positions[idx * 3 + 2] = 0;
-
-                    spiralT[idx] = Math.random();
-                    randoms[idx] = Math.random();
+                    spiralT[idx] = rand();
+                    randoms[idx] = rand();
                     idx++;
                 }
             }
         }
-    });
-
-    const types = new Float32Array(totalParticleCount).fill(1.0);
-
-    return {
-        positions,
-        spiralT,
-        randoms,
-        colors: new Float32Array(totalParticleCount * 3),
-        sizes: new Float32Array(totalParticleCount),
-        flickerPhases: new Float32Array(totalParticleCount),
-        types,
-        count: totalParticleCount,
-    };
-}
-
-/**
- * Generate dust particle colors from MagicDust color palette
- */
-function generateDustColors(
-    count: number,
-    baseColor: string,
-): { colors: Float32Array; sizes: Float32Array; flickerPhases: Float32Array } {
-    const colors = new Float32Array(count * 3);
-    const sizes = new Float32Array(count);
-    const flickerPhases = new Float32Array(count);
-
-    const base = new THREE.Color(baseColor);
-    const hsl = { h: 0, s: 0, l: 0 };
-    base.getHSL(hsl);
-
-    // Create 3 variations: lighter, base, darker
-    const colorVariations = [
-        new THREE.Color().setHSL(hsl.h, Math.min(hsl.s * 0.8, 1), Math.min(hsl.l + 0.2, 0.95)), // Lighter
-        base.clone(), // Base
-        new THREE.Color().setHSL(hsl.h, Math.min(hsl.s * 1.2, 1), Math.max(hsl.l - 0.1, 0.2)), // Darker
-    ];
-
-    const minSize = PARTICLE_CONFIG.magicDust.minSize;
-    const maxSize = PARTICLE_CONFIG.magicDust.maxSize;
-
-    for (let i = 0; i < count; i++) {
-        // Color choice with weighted distribution
-        const colorChoice = Math.random();
-        let c: THREE.Color;
-        if (colorChoice < 0.3) c = colorVariations[0];
-        else if (colorChoice < 0.7) c = colorVariations[1];
-        else c = colorVariations[2];
-
-        colors[i * 3] = c.r;
-        colors[i * 3 + 1] = c.g;
-        colors[i * 3 + 2] = c.b;
-
-        // Size variation
-        sizes[i] = minSize + Math.random() * (maxSize - minSize);
-
-        // Flicker phase
-        flickerPhases[i] = Math.random() * Math.PI * 2;
     }
-
-    return { colors, sizes, flickerPhases };
+    return { positions, spiralT, randoms, count: total };
 }
 
-/**
- * Hook that generates unified particle attributes for the universal particle system
- */
 export function useUniversalParticleSystem({
     title,
-    username,
     dustColors = PARTICLE_CONFIG.magicDust.colors,
 }: UniversalParticleSystemConfig) {
     const { viewport } = useThree();
+    const [fontsReady, setFontsReady] = useState(false);
 
-    // Get global particle count from store for ratio-based calculation
-    const globalParticleCount = useStore((state) => state.particleCount);
+    // 预加载本地 700 字重字体完成后再采样，避免退回系统默认字体
+    useEffect(() => {
+        let alive = true;
+        const loadPromises = [
+            document.fonts.load('700 110px "Mountains of Christmas"'),
+            document.fonts.load('400 110px "Mountains of Christmas"'),
+        ];
+        Promise.all(loadPromises)
+            .catch(() => {})
+            .finally(() => { if (alive) setFontsReady(true); });
+        return () => { alive = false; };
+    }, []);
 
-    // Calculate dust particle count based on config ratios (matching original MagicDust)
-    // Formula: Math.max(particleCount * ratio, minCount) * 6 (trail density multiplier)
-    const dustParticleCount = Math.floor(
-        Math.max(
-            globalParticleCount * PARTICLE_CONFIG.ratios.magicDust,
-            PARTICLE_CONFIG.minCounts.magicDust,
-        ) * 6 // *6 for trail density, matching original MagicDust
-    );
+    const isCompact = typeof window !== 'undefined' && window.innerWidth < 768;
+    // 光环尘埃独立预算：不随树粒子滑块改变数量，避免拖动滑块触发 UPCS 重建
+    const dustBudget = isCompact ? 1800 : 3000;
 
-    // Responsive config detection using standardized getResponsiveValue for consistent behavior
     const config = LANDING_CONFIG.textParticle;
     const density = getResponsiveValue(config.density);
     const baseWorldWidth = getResponsiveValue(config.layout.worldWidth);
-
-    // Responsive layout params
     const titleY = getResponsiveValue(config.layout.titleY);
-    const usernameY = getResponsiveValue(config.layout.usernameY);
 
-    // PERF FIX: Cache worldWidth on first render to prevent re-generation on minor viewport changes
-    // Mobile browsers toggle address bar visibility, causing frequent viewport.width fluctuations.
-    // Using useRef ensures particle generation is stable after initial mount.
     const cachedWorldWidthRef = useRef<number>(-1);
     if (cachedWorldWidthRef.current < 0 && viewport.width > 0) {
-        cachedWorldWidthRef.current = Math.round(Math.min(baseWorldWidth, viewport.width * 0.85) * 10) / 10;
+        cachedWorldWidthRef.current = Math.round(Math.min(baseWorldWidth, viewport.width * 0.88) * 10) / 10;
     }
     const worldWidth = cachedWorldWidthRef.current > 0 ? cachedWorldWidthRef.current : baseWorldWidth;
+
+    const titleKey = typeof title === 'string' ? title : title.join('|');
 
     const attributes = useMemo(() => {
         const fontFamily = config.typography.titleFont;
         const fontSize = config.typography.samplingFontSize;
         const lineSpacing = config.text.lineSpacing;
+        const rand = mulberry32(20261225);
 
-        // Generate title particles - use multiline or single line based on title type
-        let titleData: TextParticleData;
-        if (typeof title === 'string') {
-            // Single line mode (desktop)
-            titleData = generateTextParticles(
-                title,
-                fontSize,
-                fontFamily,
-                density,
-                worldWidth,
-                titleY
-            );
-        } else {
-            // Multi-line mode (mobile) - title is readonly string[]
-            titleData = generateMultilineTextParticles(
-                [...title], // Convert readonly array to mutable for iteration
-                fontSize,
-                fontFamily,
-                density,
-                worldWidth,
-                titleY,
-                lineSpacing
-            );
-        }
-
-
-        // Generate username particles - REMOVED per request
-        /*
-        const usernameData = generateTextParticles(
-            username,
-            fontSize * config.typography.usernameScale,
-            config.typography.usernameFont,
-            density,
-            worldWidth * 0.6,
-            config.layout.usernameY
-        );
-        */
-
-
-        // Calculate total particle count: max of text particles and dust requirements
-        // Use the ratio-based dust count for proper density matching MagicDust
+        const titleData = typeof title === 'string'
+            ? generateTextParticles(title, fontSize, fontFamily, density, worldWidth, titleY, rand)
+            : generateMultilineTextParticles([...title], fontSize, fontFamily, density, worldWidth, titleY, lineSpacing, rand);
 
         const textParticleCount = titleData.count;
+        const totalCount = Math.max(textParticleCount, dustBudget);
 
-        const totalCount = Math.max(textParticleCount, dustParticleCount);
-
-        // Allocate combined arrays
         const allPositions = new Float32Array(totalCount * 3);
         const allSpiralT = new Float32Array(totalCount);
         const allRandoms = new Float32Array(totalCount);
         const allTypes = new Float32Array(totalCount);
 
-        // Copy title particles
         allPositions.set(titleData.positions, 0);
         allSpiralT.set(titleData.spiralT, 0);
         allRandoms.set(titleData.randoms, 0);
-        allTypes.set(titleData.types, 0);
+        for (let i = 0; i < textParticleCount; i++) allTypes[i] = 1.0;
 
-        // Fill extra particles (if totalCount > textParticleCount)
-        // These particles must start "hidden" in the cloud area to prevent bottom-up artifact
         for (let i = textParticleCount; i < totalCount; i++) {
-            // Random position generally matching text area (scattered cloud)
-            // Instead of -100, we place them around the visible center
-            allPositions[i * 3] = (Math.random() - 0.5) * 20;      // X: +/- 10
-            allPositions[i * 3 + 1] = (Math.random() - 0.5) * 10;  // Y: +/- 5 (Center screen)
-            allPositions[i * 3 + 2] = (Math.random() - 0.5) * 10;  // Z: +/- 5
-
-            // Uniform spiralT distribution for even dust coverage
-            allSpiralT[i] = i / totalCount;
-            allRandoms[i] = Math.random();
-            allTypes[i] = 0.0; // Extra particle
+            // 额外光环粒子初始藏于文字云团附近，PH_VISIBLE 阶段 aIsText=0 自动隐藏
+            allPositions[i * 3] = (rand() - 0.5) * 18;
+            allPositions[i * 3 + 1] = titleY + (rand() - 0.5) * 8;
+            allPositions[i * 3 + 2] = (rand() - 0.5) * 6;
+            allSpiralT[i] = (i - textParticleCount) / Math.max(1, totalCount - textParticleCount);
+            allRandoms[i] = rand();
+            allTypes[i] = 0.0;
         }
 
-        // Generate dust colors and sizes for all particles
-        const dustColor = dustColors[1] || dustColors[0] || PARTICLE_CONFIG.magicDust.colors[1] || '#b150e4';
-        const { colors, sizes, flickerPhases } = generateDustColors(totalCount, dustColor);
-
-        if (PARTICLE_CONFIG.performance.enableDebugLogs) {
-            console.log(`[UniversalParticleSystem] Generated ${totalCount} particles (title: ${titleData.count}, dust budget: ${dustParticleCount})`);
+        const colors = new Float32Array(totalCount * 3);
+        const sizes = new Float32Array(totalCount);
+        const flickerPhases = new Float32Array(totalCount);
+        const baseC = new THREE.Color(dustColors[1] || dustColors[0] || '#F5C451');
+        const minSize = PARTICLE_CONFIG.magicDust.minSize;
+        const maxSize = PARTICLE_CONFIG.magicDust.maxSize;
+        for (let i = 0; i < totalCount; i++) {
+            colors[i * 3] = baseC.r;
+            colors[i * 3 + 1] = baseC.g;
+            colors[i * 3 + 2] = baseC.b;
+            sizes[i] = minSize + rand() * (maxSize - minSize);
+            flickerPhases[i] = rand() * Math.PI * 2;
         }
 
         return {
@@ -463,9 +256,10 @@ export function useUniversalParticleSystem({
             flickerPhases,
             types: allTypes,
             count: totalCount,
-            textParticleCount, // Track how many are from text (vs extra dust particles)
+            textParticleCount,
         };
-    }, [title, density, worldWidth, titleY, dustColors, dustParticleCount]);
+        // eslint-disable-next-line react-hooks/exhaustive-deps
+    }, [titleKey, density, worldWidth, titleY, dustBudget, fontsReady]);
 
     return attributes;
 }
