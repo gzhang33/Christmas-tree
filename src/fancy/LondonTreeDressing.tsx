@@ -1,6 +1,6 @@
 /**
  * London Noel · 圣诞树高级装束与地面光影（V4.4 现代极简星环与攀升星尘版）
- * 1. 极细星环光线（TorusGeometry 发丝级细环，2 道盘旋攀升，非带状面片、无丝绸感）
+ * 1. 仅保留 4 串香槟金光珠队列螺旋攀升（光圈效果已按需求下线，无环无带）
  * 2. 有序螺旋攀升星尘流（3 条清晰流线等距排列的彗星亮核光粒，沿树冠外侧轨道持续向上爬升）
  * 3. 镜面霜雪冰湖地面（树影暖光倒影 + 接触暗角 AO + 钻石星霜闪烁，边缘完全渐隐）
  * 4. 前景大光圈散景雪（靠近镜头的柔焦雪花，营造电影镜头浅景深）
@@ -17,28 +17,6 @@ import { createRng } from './boughGeometry';
 /* -------------------------------------------------------------------------- */
 /* 1. 现代极简 · 极细攀升星环 + 有序螺旋攀升光粒流（共 2 draw calls）            */
 /* -------------------------------------------------------------------------- */
-
-const THIN_RING_VERT = /* glsl */ `
-varying vec3 vLocal;
-void main() {
-  vLocal = position;
-  gl_Position = projectionMatrix * modelViewMatrix * instanceMatrix * vec4(position, 1.0);
-}
-`;
-
-const THIN_RING_FRAG = /* glsl */ `
-uniform float uTime;
-uniform float uOpacity;
-uniform vec3 uTint;
-varying vec3 vLocal;
-void main() {
-  float ang = atan(vLocal.y, vLocal.x);
-  // 细环上两段柔和流光（不画成宽丝带，只在发丝细线上移动亮度）
-  float flow = pow(0.5 + 0.5 * sin(ang * 2.0 - uTime * 4.0), 3.0);
-  float a = (0.42 + 0.58 * flow) * uOpacity;
-  gl_FragColor = vec4(uTint * (0.9 + flow * 0.8), a);
-}
-`;
 
 const STAR_DUST_VERT = /* glsl */ `
 uniform float uTime;
@@ -102,24 +80,12 @@ void main() {
 }
 `;
 
-const RING_COUNT = 2;
 const LANES = 4;
 const PER_LANE = 14;
 
 const StarlightAscend: React.FC = () => {
   const groupRef = useRef<THREE.Group>(null);
-  const ringImRef = useRef<THREE.InstancedMesh>(null);
-  const ringMatRef = useRef<THREE.ShaderMaterial>(null);
   const dustMatRefs = useRef<Array<THREE.ShaderMaterial | null>>([]);
-  const dummy = useMemo(() => new THREE.Object3D(), []);
-  const ringStatesRef = useRef<Array<{ k: number; u: number; x: number; y: number; z: number; r: number }>>([]);
-
-  // 发丝级细环：管径仅为半径的 0.0045 倍（R=6 时线粗仅约 0.027 单位），杜绝一切宽面片与丝绸感
-  const ringGeo = useMemo(() => {
-    const g = new THREE.TorusGeometry(1, 0.0045, 8, 256);
-    g.rotateX(Math.PI / 2);
-    return g;
-  }, []);
 
   // 4 串平行光珠队列（每串 14 颗紧密光珠），各自 uniform 道次偏移
   const dustGeos = useMemo(() => {
@@ -142,13 +108,7 @@ const StarlightAscend: React.FC = () => {
     });
   }, []);
 
-  useEffect(() => () => { ringGeo.dispose(); dustGeos.forEach((g) => g.dispose()); }, [ringGeo, dustGeos]);
-
-  const ringUniforms = useMemo(() => ({
-    uTime: { value: 0 },
-    uOpacity: { value: 0 },
-    uTint: { value: new THREE.Color('#FFE6B8') },
-  }), []);
+  useEffect(() => () => { dustGeos.forEach((g) => g.dispose()); }, [dustGeos]);
 
   const dustUniformsArr = useMemo(() => {
     return Array.from({ length: LANES }, (_, i) => ({
@@ -164,14 +124,14 @@ const StarlightAscend: React.FC = () => {
 
   useEffect(() => {
     (window as unknown as Record<string, unknown>).__risingHalo = {
-      sample: () => ringStatesRef.current.map((r) => ({ ...r })),
+      sample: () => [],
     };
   }, []);
 
   useFrame((state, delta) => {
-    const im = ringImRef.current;
     const group = groupRef.current;
-    if (!im || !group || !ringMatRef.current) return;
+    const m0 = dustMatRefs.current[0];
+    if (!group || !m0) return;
     const st = useStore.getState();
     const active = st.landingPhase === 'tree' || st.landingPhase === 'morphing';
     const targetOp = active ? Math.max(0, 1 - treeMotion.progress * 1.45) : 0;
@@ -179,12 +139,9 @@ const StarlightAscend: React.FC = () => {
 
     const dt = Math.min(delta, 0.05);
     const t = state.clock.elapsedTime;
-    ringMatRef.current.uniforms.uTime.value = t;
-    ringMatRef.current.uniforms.uOpacity.value += (targetOp - ringMatRef.current.uniforms.uOpacity.value) * (1 - Math.exp(-4 * dt));
-    const curOp = ringMatRef.current.uniforms.uOpacity.value as number;
+    const nextOp = m0.uniforms.uOpacity.value + (targetOp - m0.uniforms.uOpacity.value) * (1 - Math.exp(-4 * dt));
 
-    // 精确透视点大小系数：viewportHeightPx / (2 * tan(fov/2))，除以 distance 得到像素
-    const sizeH = state.gl.domElement.height; // drawingBufferHeight 含像素比，直接用物理像素高度
+    const sizeH = state.gl.domElement.height;
     const fovRad = THREE.MathUtils.degToRad((state.camera as THREE.PerspectiveCamera).fov || 45);
     const projFactor = (sizeH * 0.5) / Math.tan(fovRad * 0.5);
     for (let i = 0; i < LANES; i++) {
@@ -192,49 +149,12 @@ const StarlightAscend: React.FC = () => {
       if (!m) continue;
       m.uniforms.uTime.value = t;
       m.uniforms.uProjFactor.value = projFactor;
-      m.uniforms.uOpacity.value = curOp;
+      m.uniforms.uOpacity.value = nextOp;
     }
-
-    if (!group.visible) return;
-
-    const bottomY = PARTICLE_CONFIG.treeBottomY;
-    const topSpan = PARTICLE_CONFIG.treeHeight + 2.0;
-    const states: Array<{ k: number; u: number; x: number; y: number; z: number; r: number }> = [];
-
-    for (let k = 0; k < RING_COUNT; k++) {
-      // 2 道极细星环在高度上错开半周期（约 11.4 秒一圈持续攀升）
-      const u = (t * 0.088 + k * 0.5) % 1;
-      const y = bottomY - 0.8 + u * topSpan;
-      const envR = Math.pow(Math.max(0, 1 - Math.min(u, 0.97)), 1.05) * 6.85 + 0.55;
-      const R = envR + 1.05;
-      // 极细环中心仅作轻微公转偏移，倾角固定 11° 优雅稳定
-      const orbitAngle = u * Math.PI * 4 + k * Math.PI;
-      const cx = Math.cos(orbitAngle) * 0.25;
-      const cz = Math.sin(orbitAngle) * 0.25;
-      dummy.position.set(cx, y, cz);
-      dummy.rotation.set(0.19, orbitAngle * 0.15, 0.07, 'XYZ');
-      dummy.scale.set(R, R, R);
-      dummy.updateMatrix();
-      im.setMatrixAt(k, dummy.matrix);
-      states.push({ k, u, x: cx, y, z: cz, r: R });
-    }
-    im.instanceMatrix.needsUpdate = true;
-    ringStatesRef.current = states;
   });
 
   return (
     <group ref={groupRef} visible={false} raycast={() => null}>
-      <instancedMesh ref={ringImRef} args={[ringGeo, undefined, RING_COUNT]} frustumCulled={false} raycast={() => null} renderOrder={4}>
-        <shaderMaterial
-          ref={ringMatRef}
-          vertexShader={THIN_RING_VERT}
-          fragmentShader={THIN_RING_FRAG}
-          uniforms={ringUniforms}
-          transparent
-          depthWrite={false}
-          blending={THREE.AdditiveBlending}
-        />
-      </instancedMesh>
       {dustGeos.map((g, i) => (
         <points key={i} geometry={g} frustumCulled={false} raycast={() => null} renderOrder={5}>
           <shaderMaterial
