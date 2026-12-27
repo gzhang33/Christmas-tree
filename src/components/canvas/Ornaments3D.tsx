@@ -32,6 +32,15 @@ type Vec3 = [number, number, number];
 const TAU = Math.PI * 2;
 const HANG_LEN = 0.24;
 const OUT_DX = 0.28;
+const ZERO_MATRIX = new THREE.Matrix4().makeScale(0, 0, 0);
+const _snapPos = new THREE.Vector3();
+const _snapQuat = new THREE.Quaternion();
+const _snapScl = new THREE.Vector3();
+const _snapFull = new THREE.Matrix4();
+const _snapCardWorld = new THREE.Matrix4();
+const _snapCenterLocal = new THREE.Matrix4().makeTranslation(0, -HANG_LEN - 0.374, OUT_DX);
+const _frameDummy = new THREE.Object3D();
+_frameDummy.rotation.order = 'YXZ';
 
 const mulberry32 = (seed: number) => {
     let t = seed >>> 0;
@@ -699,7 +708,9 @@ const buildPlacements = (maxCount: number, poolLen = 12) => {
             const t = q.tMin + rand() * (q.tMax - q.tMin);
             const angle = rand() * TAU;
             const bp = getBoughPoint(t, angle, 1.0);
-            const pivot: Vec3 = [Math.cos(angle) * (bp.r + 0.04), bp.y + 0.03, Math.sin(angle) * (bp.r + 0.04)];
+            // 拍立得枝头吊点外推到枝梢外侧，让相纸垂在枝簇外的空气里，远离内部树粒子光斑遮挡
+            const pivotOut = type === 'POLAROID' ? bp.r + 0.30 : bp.r + 0.04;
+            const pivot: Vec3 = [Math.cos(angle) * pivotOut, bp.y + 0.03, Math.sin(angle) * pivotOut];
             // 局部 +Z 沿径向朝外 → 巴士侧面朝外、柯基脸朝外、旗面正对树外
             const rotY = Math.PI / 2 - angle + (rand() - 0.5) * 0.22;
             const scale = 0.58 + rand() * 0.10; // 整体缩小至原尺寸约 62%，更显精致
@@ -738,9 +749,9 @@ const buildPlacements = (maxCount: number, poolLen = 12) => {
                 rotY,
                 scale,
                 phase: rand() * TAU,
-                speed: 1.25 + rand() * 0.7,
-                ampX: 0.032 + rand() * 0.022,
-                ampZ: 0.028 + rand() * 0.022,
+                speed: type === 'POLAROID' ? 0.95 + rand() * 0.45 : 1.25 + rand() * 0.7,
+                ampX: type === 'POLAROID' ? 0.016 + rand() * 0.010 : 0.032 + rand() * 0.022,
+                ampZ: type === 'POLAROID' ? 0.014 + rand() * 0.009 : 0.028 + rand() * 0.022,
                 poolIdx,
             });
             break;
@@ -808,12 +819,15 @@ export const Ornaments3D: React.FC<{ maxCount: number; photos?: PhotoData[] }> =
             color: '#17110E', roughness: 0.1, metalness: 0.1, clearcoat: 1.0, envMapIntensity: 1.2,
         });
         const cardMat = new THREE.MeshStandardMaterial({
-            map: cardTex, roughness: 0.56, metalness: 0.02, envMapIntensity: 0.45,
+            map: cardTex, roughness: 0.52, metalness: 0.02, envMapIntensity: 0.5,
+            emissive: new THREE.Color('#FFF4DE'), emissiveIntensity: 0.12,
         });
         // 照片面材质：通过每实例 aUvRect 从共享图集采样各自照片（1 draw call 贴 N 张不同照片）
+        // color 设为微暖高亮系数（不用 emissiveMap，避免未裁 UV 采样整图集串色），让照片在夜景中鲜明通透
         const photoMat = new THREE.MeshStandardMaterial({
-            map: atlas.tex, roughness: 0.46, metalness: 0.02, envMapIntensity: 0.32,
+            map: atlas.tex, roughness: 0.42, metalness: 0.02, envMapIntensity: 0.36,
         });
+        photoMat.color.setRGB(1.24, 1.21, 1.15);
         photoMat.onBeforeCompile = (shader) => {
             shader.vertexShader = shader.vertexShader
                 .replace('#include <common>', '#include <common>\nattribute vec4 aUvRect;\nvarying vec4 vUvRect;')
@@ -1074,6 +1088,7 @@ export const Ornaments3D: React.FC<{ maxCount: number; photos?: PhotoData[] }> =
     useFrame((state) => {
         const group = groupRef.current;
         if (!group) return;
+        const isExplodedNow = useStore.getState().isExploded;
         // 向上找 ornamentGroup（TreeParticles 中按爆炸进度控制 visible）
         let vis = group.visible;
         let p = group.parent;
@@ -1081,11 +1096,11 @@ export const Ornaments3D: React.FC<{ maxCount: number; photos?: PhotoData[] }> =
             if (!p.visible) vis = false;
             p = p.parent;
         }
-        if (!vis) return;
+        // 爆炸第一帧即使整组已隐藏，也继续向下执行一次以保证拍立得实例矩阵全部清零
+        if (!vis && !isExplodedNow) return;
 
         const time = state.clock.elapsedTime;
-        const dummy = new THREE.Object3D();
-        dummy.rotation.order = 'YXZ';
+        const dummy = _frameDummy;
         const matByIdx = data.matrixPool;
 
         data.items.forEach((it, i) => {
@@ -1097,21 +1112,46 @@ export const Ornaments3D: React.FC<{ maxCount: number; photos?: PhotoData[] }> =
             (it as unknown as { _h?: number })._h = nh;
             dummy.position.set(it.pivot[0], it.pivot[1], it.pivot[2]);
             dummy.rotation.set(swingX, it.rotY, swingZ);
-            dummy.scale.setScalar(it.scale * (1 + 0.18 * nh));
+            dummy.scale.setScalar(it.scale * (1 + 0.24 * nh));
             dummy.updateMatrix();
             matByIdx[i].copy(dummy.matrix);
         });
 
+        // 非爆炸态：缓存拍立得相纸中心的真实世界位姿（含树自转和父级变换），供爆炸瞬间原地起飞
+        if (!isExplodedNow && vis) {
+            group.updateMatrixWorld(true);
+            const snap: Array<{ poolIdx: number; pos: [number, number, number]; quat: [number, number, number, number]; cardScale: number }> = [];
+            data.items.forEach((it, i) => {
+                if (it.type !== 'POLAROID' || it.poolIdx === undefined) return;
+                _snapFull.multiplyMatrices(group.matrixWorld, matByIdx[i]);
+                _snapCardWorld.multiplyMatrices(_snapFull, _snapCenterLocal);
+                _snapCardWorld.decompose(_snapPos, _snapQuat, _snapScl);
+                snap.push({
+                    poolIdx: it.poolIdx,
+                    pos: [_snapPos.x, _snapPos.y, _snapPos.z],
+                    quat: [_snapQuat.x, _snapQuat.y, _snapQuat.z, _snapQuat.w],
+                    cardScale: (POLAROID_PW * _snapScl.x) / 1.18,
+                });
+            });
+            polaroidBridge.takeoffSnapshot = snap;
+        }
+
         const lm = lineRef.current;
         if (lm) {
-            for (let i = 0; i < matByIdx.length; i++) lm.setMatrixAt(i, matByIdx[i]);
+            for (let i = 0; i < matByIdx.length; i++) {
+                const hideThis = isExplodedNow && data.items[i]?.type === 'POLAROID';
+                lm.setMatrixAt(i, hideThis ? ZERO_MATRIX : matByIdx[i]);
+            }
             lm.instanceMatrix.needsUpdate = true;
         }
 
         data.batchIndices.forEach((indices, bi) => {
             const im = meshRefs.current[bi];
             if (!im) return;
-            for (let k = 0; k < indices.length; k++) im.setMatrixAt(k, matByIdx[indices[k]]);
+            const isPolarBatch = data.specs[bi].type === 'POLAROID';
+            for (let k = 0; k < indices.length; k++) {
+                im.setMatrixAt(k, isExplodedNow && isPolarBatch ? ZERO_MATRIX : matByIdx[indices[k]]);
+            }
             im.instanceMatrix.needsUpdate = true;
         });
 

@@ -16,6 +16,7 @@ import { useStore } from '../../store/useStore';
 import { polaroidBridge } from '../../utils/polaroidBridge';
 import { ASSET_CONFIG } from '../../config/assets';
 import { CAMERA_CONFIG } from '../../config';
+import { PARTICLE_CONFIG } from '../../config/particles';
 import { GIFT_SPAWN_POINTS } from '../../config/giftBoxes';
 import { getResponsiveValue } from '../../utils/responsiveUtils';
 import { generateCollageLayout, type CollageLayoutItem } from '../../utils/collageLayout';
@@ -75,6 +76,10 @@ interface CardState {
     focusAmt: number;
     useVideoAmt: number;
     phase: number;
+    // 枝头拍立得原地起飞专用状态
+    useTreeStart: boolean;
+    treeStartScale: number;
+    startQuat: THREE.Quaternion;
     // 预计算的拾取用 OBB 数据
     rx: number; ry: number; rz: number;
     ux: number; uy: number; uz: number;
@@ -100,6 +105,9 @@ const makeCardState = (idx: number): CardState => ({
     focusAmt: 0,
     useVideoAmt: 0,
     phase: hash01(idx + 51) * Math.PI * 2,
+    useTreeStart: false,
+    treeStartScale: 1,
+    startQuat: new THREE.Quaternion(),
     rx: 1, ry: 0, rz: 0,
     ux: 0, uy: 1, uz: 0,
     nx: 0, ny: 0, nz: 1,
@@ -863,49 +871,92 @@ export const CollagePhotoWall: React.FC<CollagePhotoWallProps> = ({ photos }) =>
             return;
         }
 
-        // 爆炸 false -> true：从礼盒顶起飞
+        // 爆炸 false -> true：优先将树上真实拍立得从枝头原位直接起飞，其余卡片随后从礼盒起飞汇入
         if (exploded && !prevExplodedRef.current) {
             mesh.visible = true;
-            const rotY = (mesh.parent && (mesh.parent as any).__treeRotY) || 0;
-            void rotY;
+            const treePoses = polaroidBridge.takeoffSnapshot || [];
+            const pLenPool = poolRef.current.length || 1;
+            // 一对一认领匹配：每张枝头拍立得最多对应一张照片墙卡片，保证同一张相纸原地飞起
+            const matchedTree = new Int32Array(statesRef.current.length).fill(-1);
+            const claimedTree = new Uint8Array(treePoses.length);
+            for (let i = 0; i < n; i++) {
+                const lay0 = fullItems[i];
+                if (!lay0 || !lay0._basePos) continue;
+                const wantPool = lay0.poolIdx % pLenPool;
+                for (let k = 0; k < treePoses.length; k++) {
+                    if (claimedTree[k] || treePoses[k].poolIdx !== wantPool) continue;
+                    matchedTree[i] = k;
+                    claimedTree[k] = 1;
+                    break;
+                }
+            }
+
             for (let i = 0; i < statesRef.current.length; i++) {
                 const s = statesRef.current[i];
                 if (i >= n) {
                     s.mode = 'idle';
                     s.modeCode = MODE_CODE.idle;
                     s.opacity = 0;
+                    s.useTreeStart = false;
                     continue;
                 }
                 const lay = fullItems[i];
                 if (!lay._basePos) continue;
-                const gp = GIFT_SPAWN_POINTS[lay.giftIdx % GIFT_SPAWN_POINTS.length];
-                const jx = (hash01(i * 3 + 1) - 0.5) * 1.2;
-                const jz = (hash01(i * 3 + 2) - 0.5) * 1.2;
-                // 礼盒出生点随树自转角度旋转（V2 与 TreeParticles 一致）
-                const treeRot = useStore.getState().isExploded ? currentTreeRotY : 0;
-                void treeRot;
-                const spawnX = gp[0] + jx;
-                const spawnZ = gp[2] + jz;
-                s.p0.set(spawnX, gp[1], spawnZ);
-                s.curPos.copy(s.p0);
-                s.ctrl.set(
-                    spawnX * 1.5 + lay.sx * 2.2,
-                    Math.max(gp[1], lay._basePos.y) + 5.4,
-                    spawnZ * 1.3
-                );
+                const treeK = matchedTree[i];
                 s.mode = 'flying';
                 s.modeCode = MODE_CODE.flying;
                 s.time = 0;
-                s.delay = 0.03 + hash01(i) * 0.52;
-                s.duration = 1.05 + hash01(i + 997) * 0.38;
-                s.opacity = 0;
-                s.develop = 0;
                 s.hoverAmt = 0;
                 s.focusAmt = 0;
                 s.useVideoAmt = 0;
-                s.curScale = (lay._baseScale ?? 1) * 0.28;
-                // 初始姿态从看向镜头开始
-                s.quat.copy(bf.qCam);
+
+                if (treeK >= 0) {
+                    const tp = treePoses[treeK];
+                    s.useTreeStart = true;
+                    s.p0.set(tp.pos[0], tp.pos[1], tp.pos[2]);
+                    s.treeStartScale = tp.cardScale;
+                    s.delay = 0.01 + hash01(i * 7 + 3) * 0.12;
+                    s.duration = 1.12 + hash01(i + 331) * 0.34;
+                    // 弧线先向枝头外侧空气舒展（摆脱枝丛遮挡），再平滑汇入照片墙位置
+                    const horizR = Math.hypot(s.p0.x, s.p0.z) || 1;
+                    const outX = s.p0.x / horizR, outZ = s.p0.z / horizR;
+                    s.ctrl.set(
+                        s.p0.x * 0.45 + lay._basePos.x * 0.55 + outX * 3.6,
+                        Math.max(s.p0.y, lay._basePos.y) + 3.2 + outX * 0.6,
+                        s.p0.z * 0.45 + lay._basePos.z * 0.55 + outZ * 3.6
+                    );
+                } else {
+                    // 树冠本体起飞：其余照片从树冠包络立体表面向外绽放飞向镜头，整棵树同步化作照片海（无白卡纸堆）
+                    s.useTreeStart = false;
+                    const tCrown = 0.06 + 0.86 * hash01(i * 13 + 7);
+                    const angCrown = i * 2.39996323 + hash01(i * 19 + 5) * 0.45;
+                    const rCrown = (Math.pow(1 - tCrown, 1.05) * 6.85 + 0.55) * 0.96;
+                    s.p0.set(
+                        Math.cos(angCrown) * rCrown,
+                        PARTICLE_CONFIG.treeBottomY + tCrown * PARTICLE_CONFIG.treeHeight,
+                        Math.sin(angCrown) * rCrown
+                    );
+                    s.treeStartScale = (lay._baseScale ?? 1) * 0.42;
+                    s.delay = hash01(i * 11 + 17) * 0.20;
+                    s.duration = 1.05 + hash01(i + 997) * 0.36;
+                    // 初始朝向沿树冠径向朝外，仿佛本来就长在树枝上
+                    tmp.dir.set(Math.cos(angCrown), 0.32, Math.sin(angCrown)).normalize();
+                    s.startQuat.setFromUnitVectors(tmp.up.set(0, 0, 1), tmp.dir);
+                    tmp.up.set(0, 1, 0);
+                    const outX = Math.cos(angCrown), outZ = Math.sin(angCrown);
+                    s.ctrl.set(
+                        s.p0.x * 0.5 + lay._basePos.x * 0.5 + outX * 3.0,
+                        Math.max(s.p0.y, lay._basePos.y) + 3.6,
+                        s.p0.z * 0.5 + lay._basePos.z * 0.5 + outZ * 3.0
+                    );
+                }
+                s.curPos.copy(s.p0);
+                s.curScale = s.treeStartScale;
+                s.startQuat.normalize();
+                s.quat.copy(s.startQuat);
+                // 全程彩色清晰相纸直接移动，不再显影空白卡纸、不再透明闪烁
+                s.opacity = 1;
+                s.develop = 1;
             }
             prevExplodedRef.current = true;
         }
@@ -1015,10 +1066,12 @@ export const CollagePhotoWall: React.FC<CollagePhotoWallProps> = ({ photos }) =>
                 s.time += dt;
                 const p = clamp01((s.time - s.delay) / s.duration);
                 if (s.time < s.delay) {
-                    s.opacity = 0;
+                    // 起飞蓄势：保持起点枝头/树冠原位、原姿态、原大小和彩色照片
+                    s.opacity = 1;
+                    s.develop = 1;
                     s.curPos.copy(s.p0);
-                    s.curScale = lay._baseScale * 0.28;
-                    s.develop = 0;
+                    s.curScale = s.treeStartScale;
+                    s.quat.copy(s.startQuat);
                 } else {
                     const e = easeInOutCubic(p);
                     const inv = 1 - e;
@@ -1027,10 +1080,11 @@ export const CollagePhotoWall: React.FC<CollagePhotoWallProps> = ({ photos }) =>
                         inv * inv * s.p0.y + 2 * inv * e * s.ctrl.y + e * e * lay._basePos.y,
                         inv * inv * s.p0.z + 2 * inv * e * s.ctrl.z + e * e * lay._basePos.z
                     );
-                    s.opacity = smoothstep(0, 0.16, p);
-                    s.develop = smoothstep(0.2, 0.9, p);
-                    s.curScale = lay._baseScale * (0.28 + 0.72 * easeOutCubic(p));
-                    s.quat.slerp(lay._baseQuat, 1 - Math.exp(-9 * dt));
+                    // 整树相纸直接移动飞入照片墙：全程不透明彩色，不重新显影、不跳变
+                    s.opacity = 1;
+                    s.develop = 1;
+                    s.curScale = s.treeStartScale + (lay._baseScale - s.treeStartScale) * easeOutCubic(p);
+                    s.quat.slerpQuaternions(s.startQuat, lay._baseQuat, e);
                     if (p >= 1) {
                         s.mode = 'orbit';
                         s.modeCode = MODE_CODE.orbit;
@@ -1266,9 +1320,27 @@ export const CollagePhotoWall: React.FC<CollagePhotoWallProps> = ({ photos }) =>
                     layerCount: layers.size,
                     zSpanWorld: Number.isFinite(minDz) ? maxDz - minDz : 0,
                     layoutMs: Number(layoutMsRef.current.toFixed(2)),
+                    treeTakeoffCount: statesRef.current.slice(0, layoutRef.current.length).filter((s) => s.useTreeStart).length,
                     modes,
                     videoUploads: uploadCountRef.current,
                 };
+            },
+            getTreeTakeoffSample: () => {
+                const out: Array<{ i: number; poolIdx: number; p0: number[]; pos: number[]; scale: number; mode: string; opacity: number }> = [];
+                for (let i = 0; i < layoutRef.current.length; i++) {
+                    const s = statesRef.current[i];
+                    if (!s.useTreeStart || s.mode === 'idle') continue;
+                    out.push({
+                        i,
+                        poolIdx: fullLayoutRef.current?.items[i]?.poolIdx ?? -1,
+                        p0: [s.p0.x, s.p0.y, s.p0.z],
+                        pos: [s.curPos.x, s.curPos.y, s.curPos.z],
+                        scale: s.curScale,
+                        mode: s.mode,
+                        opacity: s.opacity,
+                    });
+                }
+                return out;
             },
             // 计算每张卡在当前真实相机视角下的可见面积占比（5x5 网格采样点被更高层卡覆盖的比例）
             measureVisibility: () => {
