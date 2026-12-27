@@ -209,7 +209,7 @@ export const TreeDecorations: React.FC = () => {
         const t = state.clock.elapsedTime;
         if (starGroupRef.current) {
             const vis = starVis > 0.01;
-            starGroupRef.current.visible = vis;
+            starGroupRef.current.visible = false; // 按需求统一下线树顶星星与星芒，仅保留暖金灯串
             if (vis) {
                 const pulse = 1 + Math.sin(t * 2.1) * 0.04;
                 starGroupRef.current.scale.setScalar(starVis * pulse);

@@ -49,6 +49,7 @@ export interface FancyTheme {
     body: string;
   };
   copy: {
+    ownerName?: string;
     cardKicker: string;
     heading: string;
     sub?: string;

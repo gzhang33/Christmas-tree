@@ -333,7 +333,7 @@ export const FancyHud: React.FC<FancyHudProps> = ({ uiState }) => {
                 {copy.cardKicker}
               </div>
               <div className="mt-0.5 text-sm font-semibold tracking-wider" style={{ color: ui.text, fontFamily: fonts.heading }}>
-                {userName ? `${userName} · ${theme.name}` : `${theme.name} · ${copy.badge}`}
+                {(copy.ownerName || userName) ? `${copy.ownerName || userName} · ${theme.name}` : `${theme.name} · ${copy.badge}`}
               </div>
             </div>
           </motion.div>

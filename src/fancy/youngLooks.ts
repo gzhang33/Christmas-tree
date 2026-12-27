@@ -115,6 +115,7 @@ export const YOUNG_LOOKS: Record<YoungLookId, YoungLook> = {
       },
       fonts: { heading: "Didot, 'Bodoni MT', Georgia, 'Songti SC', serif" },
       copy: {
+        ownerName: 'Gianni',
         cardKicker: 'NEO DECO · 1926 REVIVAL',
         badge: '黑金剧场',
         dockExplode: '开启黑金盛宴',
@@ -177,11 +178,11 @@ export const YOUNG_LOOKS: Record<YoungLookId, YoungLook> = {
   },
 };
 
-const getLookId = (): YoungLookId | null => {
-  if (typeof window === 'undefined') return null;
+const getLookId = (): YoungLookId | 'london' | null => {
+  if (typeof window === 'undefined') return 'deco';
   const raw = new URLSearchParams(window.location.search).get('look');
-  if (raw === 'cool' || raw === 'deco' || raw === 'poet') return raw;
-  return null;
+  if (raw === 'cool' || raw === 'deco' || raw === 'poet' || raw === 'london') return raw;
+  return 'deco'; // 用户拍板：默认正式启用「Gianni · 黑金圣诞剧场」
 };
 
 let activeLook: YoungLook | null = null;
@@ -294,7 +295,7 @@ const SKIN_CSS: Record<YoungLookId, string> = {
 
 export const applyYoungLookFromUrl = (): void => {
   const id = getLookId();
-  if (!id) return;
+  if (!id || id === 'london') return;
   const look = YOUNG_LOOKS[id];
   activeLook = look;
   const base = FANCY_THEMES.london;

@@ -696,9 +696,10 @@ void main() {
   float wAng = atan(wRel.y, wRel.x);
   float R_eff = 11.34;
   float ringOuter = exp(-pow((wr - R_eff) / 0.72, 2.0));
-  float ringInner = 0.55 * exp(-pow((wr - R_eff * 0.84) / 0.32, 2.0));
+  float ringInner = 0.55 * exp(-pow((wr - R_eff * 0.85) / 0.32, 2.0));
+  float podBandRefl = 0.48 * exp(-pow((wr - R_eff * 1.079) / 0.58, 2.0)) * (0.75 + 0.25 * cos(wAng * 32.0 - uTime * 1.1));
   float beads = pow(0.5 + 0.5 * cos(wAng * 32.0 - uTime * 1.4), 8.0) * exp(-pow((wr - R_eff * 0.92) / 2.0, 2.0)) * 0.55;
-  float wheelRefl = (ringOuter + ringInner + beads) * (0.8 + 0.2 * sin(P.z * 9.0 - uTime * 3.0));
+  float wheelRefl = (ringOuter + ringInner + podBandRefl + beads) * (0.8 + 0.2 * sin(P.z * 9.0 - uTime * 3.0));
 
   // 河水底色与水面横向波光
   vec3 waterBase = vec3(0.006, 0.018, 0.045);
@@ -837,24 +838,23 @@ const LondonSkylineAndLights: React.FC<{
 };
 
 /* -------------------------------------------------------------------------- */
-/* 升级伦敦眼：A 字钢支架 + 追光跑马灯泡 + 内透暖光吊舱                          */
-/* -------------------------------------------------------------------------- */
-
 const EYE_BULB_VERT = /* glsl */ `
 uniform float uTime;
 uniform float uOpacity;
+uniform float uPixelRatio;
 attribute vec3 aColor;
 attribute float aPhase;
 varying vec3 vColor;
 varying float vAlpha;
 void main() {
-  float tw = 0.76 + 0.24 * sin(uTime * 2.2 + aPhase * 6.2831);
-  float chase = pow(0.5 + 0.5 * sin(aPhase * 6.2831 * 3.0 - uTime * 2.6), 8.0);
-  vColor = aColor * (1.15 + tw * 0.35 + chase * 1.1);
-  vAlpha = uOpacity * min(1.0, tw + chase * 0.6);
+  float tw = 0.80 + 0.20 * sin(uTime * 1.8 + aPhase * 6.2831);
+  float chase = pow(0.5 + 0.5 * sin(aPhase * 6.2831 * 2.0 - uTime * 1.9), 14.0);
+  vColor = aColor * (1.05 + tw * 0.28 + chase * 0.95);
+  vAlpha = uOpacity * min(1.0, tw + chase * 0.5);
   vec4 mv = modelViewMatrix * vec4(position, 1.0);
   gl_Position = projectionMatrix * mv;
-  gl_PointSize = clamp(165.0 / max(1.0, -mv.z), 2.5, 9.0);
+  // 精致小灯珠，不糊成大圆团
+  gl_PointSize = clamp((52.0 * uPixelRatio) / max(1.0, -mv.z), 2.0, 8.5);
 }
 `;
 
@@ -864,118 +864,210 @@ varying float vAlpha;
 void main() {
   float d = length(gl_PointCoord - 0.5) * 2.0;
   if (d > 1.0) discard;
-  float a = smoothstep(1.0, 0.2, d);
-  gl_FragColor = vec4(vColor, a * vAlpha);
+  float core = exp(-d * d * 7.5);
+  float glow = smoothstep(1.0, 0.1, d) * 0.32;
+  gl_FragColor = vec4(vColor * (1.0 + core * 0.5), (core + glow) * vAlpha);
 }
 `;
 
+/** 把一组空间线段（起终点+半径）烘焙成静态 InstancedMesh 矩阵，1 draw call 画所有钢杆 */
+const buildRodMatrices = (
+  rods: Array<{ a: THREE.Vector3; b: THREE.Vector3; r: number }>
+): THREE.Matrix4[] => {
+  const up = new THREE.Vector3(0, 1, 0);
+  const dir = new THREE.Vector3();
+  const mid = new THREE.Vector3();
+  const quat = new THREE.Quaternion();
+  const scale = new THREE.Vector3();
+  return rods.map(({ a, b, r }) => {
+    dir.subVectors(b, a);
+    const len = dir.length();
+    mid.addVectors(a, b).multiplyScalar(0.5);
+    quat.setFromUnitVectors(up, dir.normalize());
+    scale.set(r, len, r);
+    return new THREE.Matrix4().compose(mid, quat, scale);
+  });
+};
+
 const LondonEyeWheel: React.FC = () => {
+  const lk = getYoungLook();
   const groupRef = useRef<THREE.Group>(null);
   const wheelRotRef = useRef<THREE.Group>(null);
-  const cabinsRef = useRef<THREE.InstancedMesh>(null);
-  const cabinGlowRef = useRef<THREE.InstancedMesh>(null);
-  const ringMat1 = useRef<THREE.MeshBasicMaterial>(null);
-  const ringMat2 = useRef<THREE.MeshBasicMaterial>(null);
-  const spokeMat = useRef<THREE.LineBasicMaterial>(null);
-  const legMat = useRef<THREE.MeshBasicMaterial>(null);
-  const cabinMat = useRef<THREE.MeshBasicMaterial>(null);
-  const cabinGlowMat = useRef<THREE.MeshBasicMaterial>(null);
-  const bulbMat = useRef<THREE.ShaderMaterial>(null);
+  // 吊舱部件实例（水平保持 + 外挂在轮缘外侧）
+  const podGlassRef = useRef<THREE.InstancedMesh>(null);
+  const podCoreRef = useRef<THREE.InstancedMesh>(null);
+  const podBandRef = useRef<THREE.InstancedMesh>(null);
+  const podArmRef = useRef<THREE.InstancedMesh>(null);
+
+  // 材质 refs（统一跟随 dim 淡出）
+  const steelMatRef = useRef<THREE.MeshStandardMaterial>(null);
+  const supportSteelMatRef = useRef<THREE.MeshStandardMaterial>(null);
+  const rimOuterMatRef = useRef<THREE.MeshBasicMaterial>(null);
+  const rimInnerMatRef = useRef<THREE.MeshBasicMaterial>(null);
+  const spokeMatRef = useRef<THREE.LineBasicMaterial>(null);
+  const cableMatRef = useRef<THREE.MeshBasicMaterial>(null);
+  const podGlassMatRef = useRef<THREE.MeshStandardMaterial>(null);
+  const podCoreMatRef = useRef<THREE.MeshBasicMaterial>(null);
+  const podBandMatRef = useRef<THREE.MeshStandardMaterial>(null);
+  const hubGlowMatRef = useRef<THREE.MeshBasicMaterial>(null);
+  const bulbMatRef = useRef<THREE.ShaderMaterial>(null);
+
   const angleRef = useRef(0.3);
   const explodeDimRef = useRef(1);
   const dummy = useMemo(() => new THREE.Object3D(), []);
 
-  const R = 16.2;
+  const R = 16.2; // 外圈主环半径（保持不变，水面倒影 R_eff=11.34 严格对应）
+  const R_IN = R * 0.85; // 内圈加强环半径
+  const R_POD = R + 1.28; // 外挂胶囊中心轨道半径（伦敦眼标志性外悬玻璃舱）
   const cabinCount = 32;
+  const ringHalfZ = 0.62; // 前后双圈间距半宽
 
+  // 1) 轮体金属细杆（外圈前后双环 V 字空间桁架 + 内外圈径向横撑）——静态矩阵，1 draw call
+  const wheelRodMatrices = useMemo(() => {
+    const rods: Array<{ a: THREE.Vector3; b: THREE.Vector3; r: number }> = [];
+    const n = 64;
+    for (let i = 0; i < n; i++) {
+      const a0 = (i / n) * Math.PI * 2;
+      const a1 = ((i + 1) / n) * Math.PI * 2;
+      // 外圈前后双管之间的交错斜拉撑（空间圆筒桁架）
+      const of = new THREE.Vector3(Math.cos(a0) * R, Math.sin(a0) * R, ringHalfZ);
+      const ob = new THREE.Vector3(Math.cos(a1) * R, Math.sin(a1) * R, -ringHalfZ);
+      const ofNext = new THREE.Vector3(Math.cos(a1) * R, Math.sin(a1) * R, ringHalfZ);
+      rods.push({ a: of, b: ob, r: 0.028 });
+      if (i % 2 === 0) {
+        const ob0 = new THREE.Vector3(Math.cos(a0) * R, Math.sin(a0) * R, -ringHalfZ);
+        rods.push({ a: ob0, b: ofNext, r: 0.026 });
+      }
+      // 内外圈前后两侧的径向连接杆
+      for (const z of [ringHalfZ, -ringHalfZ]) {
+        rods.push({
+          a: new THREE.Vector3(Math.cos(a0) * R_IN, Math.sin(a0) * R_IN, z),
+          b: new THREE.Vector3(Math.cos(a0) * R, Math.sin(a0) * R, z),
+          r: 0.036,
+        });
+      }
+    }
+    return buildRodMatrices(rods);
+  }, [R, R_IN]);
+
+  // 2) 双锥面切向交错编织张力索辐条（自行车轮式张拉结构，伦敦眼灵魂特征）
   const spokesGeo = useMemo(() => {
     const pts: number[] = [];
-    const n = 48;
+    const hubR = 1.55;
+    const n = 64;
     for (let i = 0; i < n; i++) {
       const a = (i / n) * Math.PI * 2;
-      pts.push(Math.cos(a) * (R * 0.84), Math.sin(a) * (R * 0.84), 0);
-      pts.push(Math.cos(a) * R, Math.sin(a) * R, 0);
-      if (i % 2 === 0) {
-        pts.push(0, 0, 0);
-        pts.push(Math.cos(a) * R * 0.84, Math.sin(a) * R * 0.84, 0);
+      for (const side of [1, -1]) {
+        const zHub = side * 1.38;
+        const zRim = side * ringHalfZ;
+        // 切向交错 ±0.14 rad，形成对称蕾丝状编织网
+        const aShift = a + (i % 2 === 0 ? 0.14 : -0.14);
+        pts.push(Math.cos(a) * hubR, Math.sin(a) * hubR, zHub);
+        pts.push(Math.cos(aShift) * R, Math.sin(aShift) * R, zRim);
+        // 内圈交叉加强索
+        pts.push(Math.cos(a) * 2.4, Math.sin(a) * 2.4, zHub * 0.7);
+        pts.push(Math.cos(a - (i % 2 === 0 ? 0.12 : -0.12)) * R_IN, Math.sin(a - (i % 2 === 0 ? 0.12 : -0.12)) * R_IN, zRim);
       }
     }
     const g = new THREE.BufferGeometry();
     g.setAttribute('position', new THREE.Float32BufferAttribute(pts, 3));
     return g;
+  }, [R, R_IN]);
+
+  // 3) 支撑结构（静态，1 draw call）：单侧悬臂 A 字双腿（全在临河前侧 z>0）+ 基座 + 横撑 + 后侧 5 根锚定钢索
+  const { supportMatrices, cableMatrices } = useMemo(() => {
+    const yGround = -19.2;
+    const hubFront = new THREE.Vector3(0, 0, 2.35);
+    const rods: Array<{ a: THREE.Vector3; b: THREE.Vector3; r: number }> = [];
+    // 标志性前倾 A 字双支柱
+    const baseL = new THREE.Vector3(-8.6, yGround, 6.2);
+    const baseR = new THREE.Vector3(8.6, yGround, 6.2);
+    rods.push({ a: baseL, b: hubFront, r: 0.46 });
+    rods.push({ a: baseR, b: hubFront, r: 0.46 });
+    // A 字双腿之间水平与 X 形稳定撑
+    const lowL = new THREE.Vector3(-5.6, yGround * 0.52, 4.9);
+    const lowR = new THREE.Vector3(5.6, yGround * 0.52, 4.9);
+    const midL = new THREE.Vector3(-3.1, yGround * 0.25, 3.85);
+    const midR = new THREE.Vector3(3.1, yGround * 0.25, 3.85);
+    rods.push({ a: lowL, b: lowR, r: 0.18 });
+    rods.push({ a: lowL, b: midR, r: 0.12 });
+    rods.push({ a: lowR, b: midL, r: 0.12 });
+    // 后轴承稳定斜撑（细，连到后侧地基）
+    rods.push({ a: new THREE.Vector3(0, yGround, -5.8), b: new THREE.Vector3(0, 0, -2.1), r: 0.26 });
+
+    // 后侧锚定钢拉索（真实 London Eye 悬臂后部钢索：从轮体上缘向后下方锚固）
+    const cableRods: Array<{ a: THREE.Vector3; b: THREE.Vector3; r: number }> = [];
+    const anchorAngles = [Math.PI * 0.34, Math.PI * 0.42, Math.PI * 0.50, Math.PI * 0.58, Math.PI * 0.66];
+    for (const ang of anchorAngles) {
+      // 锚固在河堤岸台（水面以上 y=-11.4），扇形收拢向后岸侧，不穿水、不穿轮心
+      const landX = Math.cos(ang) * 12.8;
+      const landY = -11.4;
+      const landZ = -6.4;
+      cableRods.push({
+        a: new THREE.Vector3(Math.cos(ang) * (R - 0.15), Math.sin(ang) * (R - 0.15), -ringHalfZ - 0.2),
+        b: new THREE.Vector3(landX, landY, landZ),
+        r: 0.034,
+      });
+    }
+    return {
+      supportMatrices: buildRodMatrices(rods),
+      cableMatrices: buildRodMatrices(cableRods),
+    };
   }, [R]);
 
-  // A 字钢支架腿（连接地面支点与轮毂轴心）+ 横撑
-  const legs = useMemo(() => {
-    const makeStrut = (p0: THREE.Vector3, p1: THREE.Vector3, r: number) => {
-      const dir = new THREE.Vector3().subVectors(p1, p0);
-      const len = dir.length();
-      const mid = new THREE.Vector3().addVectors(p0, p1).multiplyScalar(0.5);
-      const q = new THREE.Quaternion().setFromUnitVectors(new THREE.Vector3(0, 1, 0), dir.clone().normalize());
-      const euler = new THREE.Euler().setFromQuaternion(q);
-      return { mid, euler, len, r };
-    };
-    const hubF = new THREE.Vector3(0, 0, 0.8);
-    const hubB = new THREE.Vector3(0, 0, -0.8);
-    const yGround = -19.0; // 在 0.7 缩放后世界底部位于地面/河岸下
-    return [
-      makeStrut(new THREE.Vector3(-10.5, yGround, 4.2), hubF, 0.32),
-      makeStrut(new THREE.Vector3(10.5, yGround, 4.2), hubF, 0.32),
-      makeStrut(new THREE.Vector3(-10.5, yGround, -4.2), hubB, 0.32),
-      makeStrut(new THREE.Vector3(10.5, yGround, -4.2), hubB, 0.32),
-      makeStrut(new THREE.Vector3(-7.2, -9.2, 3.2), new THREE.Vector3(7.2, -9.2, 3.2), 0.14), // 横向拉杆
-    ];
-  }, []);
-
+  // 4) 灯珠星点（外圈 192 + 内圈 128，暖金与香槟白流动，不再突兀跳红）
   const bulbsGeo = useMemo(() => {
     const positions: number[] = [];
     const colors: number[] = [];
     const phases: number[] = [];
-    const gold = new THREE.Color('#FFD46B');
-    const cream = new THREE.Color('#FFF0C2');
-    const red = new THREE.Color('#FF4A5E');
-    for (let ring = 0; ring < 2; ring++) {
-      const rr = ring === 0 ? R : R * 0.84;
-      const n = ring === 0 ? 160 : 96;
+    const baseCol = new THREE.Color(lk?.eyeRingColor || '#FFD166');
+    const warmGold = new THREE.Color('#FFD98E');
+    const cream = new THREE.Color('#FFF4D6');
+    const goldC = lk ? baseCol : warmGold;
+    const addRing = (rr: number, n: number, z: number) => {
       for (let i = 0; i < n; i++) {
         const a = (i / n) * Math.PI * 2;
-        positions.push(Math.cos(a) * rr, Math.sin(a) * rr, 0.12);
-        const c = i % 16 === 0 ? red : i % 4 === 0 ? cream : gold;
+        positions.push(Math.cos(a) * rr, Math.sin(a) * rr, z);
+        const c = i % 5 === 0 ? cream : goldC;
         colors.push(c.r, c.g, c.b);
         phases.push(i / n);
       }
-    }
+    };
+    addRing(R, 192, ringHalfZ + 0.1);
+    addRing(R, 192, -ringHalfZ - 0.1);
+    addRing(R_IN, 128, ringHalfZ + 0.08);
+    addRing(R_IN, 128, -ringHalfZ - 0.08);
     const g = new THREE.BufferGeometry();
     g.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
     g.setAttribute('aColor', new THREE.Float32BufferAttribute(colors, 3));
     g.setAttribute('aPhase', new THREE.Float32BufferAttribute(phases, 1));
     return g;
-  }, [R]);
+  }, [R, R_IN, lk]);
 
-  useEffect(() => {
-    if (cabinsRef.current) {
-      const red = new THREE.Color('#C81D3A');
-      const gold = new THREE.Color('#D9A441');
-      for (let i = 0; i < cabinCount; i++) {
-        cabinsRef.current.setColorAt(i, i % 2 === 0 ? red : gold);
-      }
-      if (cabinsRef.current.instanceColor) cabinsRef.current.instanceColor.needsUpdate = true;
-    }
-  }, [cabinCount]);
+  // 初始化静态杆件矩阵（只写一次）
+  const setStaticRods = (im: THREE.InstancedMesh | null, mats: THREE.Matrix4[]) => {
+    if (!im) return;
+    mats.forEach((m, i) => im.setMatrixAt(i, m));
+    im.instanceMatrix.needsUpdate = true;
+    im.computeBoundingSphere();
+  };
 
-  useEffect(() => () => {
-    spokesGeo.dispose();
-    bulbsGeo.dispose();
-  }, [spokesGeo, bulbsGeo]);
+  const rimColor1 = useMemo(() => new THREE.Color(lk?.eyeRingColor || '#FFD166').multiplyScalar(1.22), [lk]);
+  const rimColor2Hex = lk?.id === 'cool' ? '#BFEFFF' : lk?.id === 'poet' ? '#FFD49B' : '#F2CE84';
+  const rimColor2 = useMemo(() => new THREE.Color(rimColor2Hex).multiplyScalar(1.15), [rimColor2Hex]);
+  const podGlowHex = lk?.id === 'cool' ? '#C6F6FF' : lk?.id === 'poet' ? '#FFD492' : '#FFE5B5';
+  const podGlowColor = useMemo(() => new THREE.Color(podGlowHex).multiplyScalar(1.28), [podGlowHex]);
 
-  const bulbUniforms = useMemo(() => ({ uTime: { value: 0 }, uOpacity: { value: 0 } }), []);
+  const bulbUniforms = useMemo(() => ({ uTime: { value: 0 }, uOpacity: { value: 0 }, uPixelRatio: { value: 1 } }), []);
+
+  useEffect(() => () => { spokesGeo.dispose(); bulbsGeo.dispose(); }, [spokesGeo, bulbsGeo]);
 
   useFrame((state, delta) => {
     const dt = Math.min(delta, 0.05);
     const w = fancyRuntime.weights.london;
     const isExploded = useStore.getState().isExploded;
     explodeDimRef.current += ((isExploded ? 0.42 : 1) - explodeDimRef.current) * (1 - Math.exp(-3 * dt));
-    angleRef.current += dt * 0.035;
+    angleRef.current += dt * 0.032;
 
     if (groupRef.current) {
       groupRef.current.visible = w > 0.01;
@@ -984,64 +1076,163 @@ const LondonEyeWheel: React.FC = () => {
     if (wheelRotRef.current) wheelRotRef.current.rotation.z = angleRef.current;
 
     const dim = explodeDimRef.current * w;
-    if (ringMat1.current) ringMat1.current.opacity = 0.68 * dim;
-    if (ringMat2.current) ringMat2.current.opacity = 0.42 * dim;
-    if (spokeMat.current) spokeMat.current.opacity = 0.22 * dim;
-    if (legMat.current) legMat.current.opacity = 0.95 * dim;
-    if (cabinMat.current) cabinMat.current.opacity = 0.98 * dim;
-    if (cabinGlowMat.current) cabinGlowMat.current.opacity = dim;
-    if (bulbMat.current) {
-      bulbMat.current.uniforms.uTime.value = state.clock.elapsedTime;
-      bulbMat.current.uniforms.uOpacity.value = dim;
+    if (rimOuterMatRef.current) rimOuterMatRef.current.opacity = 0.95 * dim;
+    if (rimInnerMatRef.current) rimInnerMatRef.current.opacity = 0.62 * dim;
+    if (spokeMatRef.current) spokeMatRef.current.opacity = 0.30 * dim;
+    if (steelMatRef.current) steelMatRef.current.opacity = 0.96 * dim;
+    if (supportSteelMatRef.current) supportSteelMatRef.current.opacity = 0.98 * dim;
+    if (cableMatRef.current) cableMatRef.current.opacity = 0.42 * dim;
+    if (podGlassMatRef.current) podGlassMatRef.current.opacity = 0.30 * dim;
+    if (podCoreMatRef.current) podCoreMatRef.current.opacity = 0.96 * dim;
+    if (podBandMatRef.current) podBandMatRef.current.opacity = 0.92 * dim;
+    if (hubGlowMatRef.current) hubGlowMatRef.current.opacity = 0.9 * dim;
+    if (bulbMatRef.current) {
+      bulbMatRef.current.uniforms.uTime.value = state.clock.elapsedTime;
+      bulbMatRef.current.uniforms.uPixelRatio.value = state.gl.getPixelRatio();
+      bulbMatRef.current.uniforms.uOpacity.value = dim;
     }
 
-    if (cabinsRef.current && cabinGlowRef.current && groupRef.current?.visible) {
+    if (podGlassRef.current && podCoreRef.current && podBandRef.current && podArmRef.current && groupRef.current?.visible) {
       const s = Math.min(1, w * 1.5);
       for (let i = 0; i < cabinCount; i++) {
         const a = (i / cabinCount) * Math.PI * 2 + angleRef.current;
-        dummy.position.set(Math.cos(a) * R, Math.sin(a) * R - 0.5, 0.2);
-        dummy.rotation.set(0, 0, 0);
-        dummy.scale.setScalar(s);
-        dummy.updateMatrix();
-        cabinsRef.current.setMatrixAt(i, dummy.matrix);
-        cabinGlowRef.current.setMatrixAt(i, dummy.matrix);
+        const ca = Math.cos(a);
+        const sa = Math.sin(a);
+
+        // 胶囊水平不翻转，中心位于外轮缘外侧 R_POD
+        const px = ca * R_POD;
+        const py = sa * R_POD;
+        const pz = 0.35;
+
+        // 玻璃外舱：宽椭圆胶囊
+        dummy.matrix.compose(
+          new THREE.Vector3(px, py, pz),
+          new THREE.Quaternion(),
+          new THREE.Vector3(0.80 * s, 0.62 * s, 0.56 * s)
+        );
+        podGlassRef.current.setMatrixAt(i, dummy.matrix);
+
+        // 舱内暖灯芯
+        dummy.matrix.compose(
+          new THREE.Vector3(px, py - 0.02, pz),
+          new THREE.Quaternion(),
+          new THREE.Vector3(0.63 * s, 0.45 * s, 0.41 * s)
+        );
+        podCoreRef.current.setMatrixAt(i, dummy.matrix);
+
+        // 上下两道银色金属腰箍（水平椭圆截面环，实例 i*2 与 i*2+1）
+        for (let b = 0; b < 2; b++) {
+          dummy.matrix.compose(
+            new THREE.Vector3(px, py + (b === 0 ? -0.16 : 0.14), pz),
+            new THREE.Quaternion().setFromEuler(new THREE.Euler(Math.PI / 2, 0, 0)),
+            new THREE.Vector3(0.80 * s, 0.57 * s, 0.8 * s)
+          );
+          podBandRef.current.setMatrixAt(i * 2 + b, dummy.matrix);
+        }
+
+        // 外挂短钢吊臂（沿径向连接外轮缘 R 与胶囊内端，保持随轮旋转朝向圆心）
+        const armLen = R_POD - R + 0.42;
+        const armMidR = (R - 0.12) + armLen * 0.5 - 0.2;
+        const qArm = new THREE.Quaternion().setFromEuler(new THREE.Euler(0, 0, a - Math.PI / 2));
+        dummy.matrix.compose(
+          new THREE.Vector3(ca * armMidR, sa * armMidR, pz - 0.1),
+          qArm,
+          new THREE.Vector3(0.11 * s, armLen * s, 0.11 * s)
+        );
+        podArmRef.current.setMatrixAt(i, dummy.matrix);
       }
-      cabinsRef.current.instanceMatrix.needsUpdate = true;
-      cabinGlowRef.current.instanceMatrix.needsUpdate = true;
+      podGlassRef.current.instanceMatrix.needsUpdate = true;
+      podCoreRef.current.instanceMatrix.needsUpdate = true;
+      podBandRef.current.instanceMatrix.needsUpdate = true;
+      podArmRef.current.instanceMatrix.needsUpdate = true;
     }
   });
 
   return (
     <group ref={groupRef} position={[-26, 2.2, -52]} visible={false} raycast={() => null}>
       <group scale={0.7} raycast={() => null}>
-        {/* A 字支架腿 */}
-        {legs.map((leg, idx) => (
-          <mesh key={idx} position={leg.mid} rotation={leg.euler} raycast={() => null}>
-            <cylinderGeometry args={[leg.r * 0.85, leg.r, leg.len, 8]} />
-            <meshBasicMaterial ref={idx === 0 ? legMat : undefined} color={idx === 4 ? '#274575' : '#3A5C92'} transparent opacity={0.95} depthWrite={false} />
+        {/* 静态支撑：A 字悬臂钢柱 + 横撑（金属材质，有体积感） */}
+        <instancedMesh
+          ref={(el) => setStaticRods(el, supportMatrices)}
+          args={[undefined, undefined, supportMatrices.length]}
+          frustumCulled={false}
+          raycast={() => null}
+        >
+          <cylinderGeometry args={[1, 1, 1, 10]} />
+          <meshStandardMaterial ref={supportSteelMatRef} color="#DDD0B6" metalness={0.76} roughness={0.28} emissive="#3E321D" emissiveIntensity={0.5} transparent opacity={0.98} />
+        </instancedMesh>
+
+        {/* 混凝土基座墩 */}
+        {[-8.6, 8.6].map((bx) => (
+          <mesh key={bx} position={[bx, -18.9, 6.2]} raycast={() => null}>
+            <boxGeometry args={[2.2, 1.4, 2.4]} />
+            <meshBasicMaterial color="#26334A" transparent opacity={0.95} />
           </mesh>
         ))}
-        {/* 轴心轮毂 */}
-        <mesh position={[0, 0, 0.8]} rotation={[Math.PI / 2, 0, 0]} raycast={() => null}>
-          <cylinderGeometry args={[0.7, 0.7, 1.8, 16]} />
-          <meshBasicMaterial color="#FFD166" transparent opacity={0.85} />
+
+        {/* 后侧悬臂锚定钢索 */}
+        <instancedMesh
+          ref={(el) => setStaticRods(el, cableMatrices)}
+          args={[undefined, undefined, cableMatrices.length]}
+          frustumCulled={false}
+          raycast={() => null}
+        >
+          <cylinderGeometry args={[1, 1, 1, 6]} />
+          <meshBasicMaterial ref={cableMatRef} color="#E8D3A0" transparent opacity={0.42} />
+        </instancedMesh>
+
+        {/* 轴承轮毂（轴承主轴 + 前后法兰盘） */}
+        <mesh position={[0, 0, 0]} rotation={[Math.PI / 2, 0, 0]} raycast={() => null}>
+          <cylinderGeometry args={[1.15, 1.15, 3.4, 24]} />
+          <meshStandardMaterial color="#C7D2E3" metalness={0.78} roughness={0.26} emissive="#2B3344" emissiveIntensity={0.45} />
+        </mesh>
+        {[-1.45, 1.45].map((hz) => (
+          <mesh key={hz} position={[0, 0, hz]} rotation={[Math.PI / 2, 0, 0]} raycast={() => null}>
+            <cylinderGeometry args={[2.05, 2.05, 0.32, 32]} />
+            <meshStandardMaterial color="#D9C493" metalness={0.82} roughness={0.24} emissive="#4A3B1C" emissiveIntensity={0.4} />
+          </mesh>
+        ))}
+        <mesh position={[0, 0, 1.64]} raycast={() => null}>
+          <torusGeometry args={[1.35, 0.09, 8, 40]} />
+          <meshBasicMaterial ref={hubGlowMatRef} color={rimColor1} toneMapped={false} transparent opacity={0.9} />
         </mesh>
 
+        {/* 旋转轮体：双圈外缘 + 双圈内环 + 空间桁架 + 编织张力索 */}
         <group ref={wheelRotRef} raycast={() => null}>
-          <mesh raycast={() => null}>
-            <torusGeometry args={[R, 0.06, 8, 160]} />
-            <meshBasicMaterial ref={ringMat1} color={getYoungLook()?.eyeRingColor || '#FFD166'} transparent opacity={0.65} depthWrite={false} toneMapped={false} />
+          <mesh position={[0, 0, ringHalfZ]} raycast={() => null}>
+            <torusGeometry args={[R, 0.075, 10, 192]} />
+            <meshBasicMaterial ref={rimOuterMatRef} color={rimColor1} transparent opacity={0.95} toneMapped={false} />
           </mesh>
-          <mesh raycast={() => null}>
-            <torusGeometry args={[R * 0.84, 0.04, 8, 144]} />
-            <meshBasicMaterial ref={ringMat2} color={getYoungLook()?.eyeRing2Color || '#E9C46A'} transparent opacity={0.4} depthWrite={false} toneMapped={false} />
+          <mesh position={[0, 0, -ringHalfZ]} raycast={() => null}>
+            <torusGeometry args={[R, 0.075, 10, 192]} />
+            <meshBasicMaterial color={rimColor1} transparent opacity={0.86} toneMapped={false} />
           </mesh>
+          <mesh position={[0, 0, ringHalfZ]} raycast={() => null}>
+            <torusGeometry args={[R_IN, 0.052, 8, 160]} />
+            <meshBasicMaterial ref={rimInnerMatRef} color={rimColor2} transparent opacity={0.62} toneMapped={false} />
+          </mesh>
+          <mesh position={[0, 0, -ringHalfZ]} raycast={() => null}>
+            <torusGeometry args={[R_IN, 0.052, 8, 160]} />
+            <meshBasicMaterial color={rimColor2} transparent opacity={0.48} toneMapped={false} />
+          </mesh>
+
+          <instancedMesh
+            ref={(el) => setStaticRods(el, wheelRodMatrices)}
+            args={[undefined, undefined, wheelRodMatrices.length]}
+            frustumCulled={false}
+            raycast={() => null}
+          >
+            <cylinderGeometry args={[1, 1, 1, 6]} />
+            <meshStandardMaterial ref={steelMatRef} color="#D4CBB8" metalness={0.65} roughness={0.32} emissive="#4A4130" emissiveIntensity={0.45} transparent opacity={0.96} />
+          </instancedMesh>
+
           <lineSegments geometry={spokesGeo} raycast={() => null}>
-            <lineBasicMaterial ref={spokeMat} color="#E9C46A" transparent opacity={0.2} depthWrite={false} />
+            <lineBasicMaterial ref={spokeMatRef} color="#F2D79B" transparent opacity={0.30} depthWrite={false} />
           </lineSegments>
+
           <points geometry={bulbsGeo} frustumCulled={false} raycast={() => null}>
             <shaderMaterial
-              ref={bulbMat}
+              ref={bulbMatRef}
               uniforms={bulbUniforms}
               vertexShader={EYE_BULB_VERT}
               fragmentShader={EYE_BULB_FRAG}
@@ -1052,15 +1243,25 @@ const LondonEyeWheel: React.FC = () => {
           </points>
         </group>
 
-        {/* 外部彩色胶囊舱壳 */}
-        <instancedMesh ref={cabinsRef} args={[undefined, undefined, cabinCount]} frustumCulled={false} raycast={() => null}>
-          <boxGeometry args={[0.92, 0.68, 0.48]} />
-          <meshBasicMaterial ref={cabinMat} transparent opacity={0.98} toneMapped={false} />
+        {/* 32 组外挂椭圆玻璃观景胶囊：吊臂 + 舱内暖灯芯 + 半透玻璃外壳 + 上下金属腰箍 */}
+        <instancedMesh ref={podArmRef} args={[undefined, undefined, cabinCount]} frustumCulled={false} raycast={() => null}>
+          <cylinderGeometry args={[1, 1, 1, 8]} />
+          <meshStandardMaterial color="#C8B48A" metalness={0.7} roughness={0.3} transparent opacity={0.95} />
         </instancedMesh>
-        {/* 内部暖黄观景窗（略凸出正面，像舱内亮起灯） */}
-        <instancedMesh ref={cabinGlowRef} args={[undefined, undefined, cabinCount]} frustumCulled={false} raycast={() => null}>
-          <boxGeometry args={[0.64, 0.40, 0.54]} />
-          <meshBasicMaterial ref={cabinGlowMat} color={new THREE.Color('#FFE9B5').multiplyScalar(1.15)} transparent opacity={1} toneMapped={false} />
+
+        <instancedMesh ref={podCoreRef} args={[undefined, undefined, cabinCount]} frustumCulled={false} raycast={() => null} renderOrder={2}>
+          <sphereGeometry args={[1, 20, 14]} />
+          <meshBasicMaterial ref={podCoreMatRef} color={podGlowColor} toneMapped={false} transparent opacity={0.96} />
+        </instancedMesh>
+
+        <instancedMesh ref={podGlassRef} args={[undefined, undefined, cabinCount]} frustumCulled={false} raycast={() => null} renderOrder={3}>
+          <sphereGeometry args={[1, 24, 16]} />
+          <meshStandardMaterial ref={podGlassMatRef} color="#E4F0FF" metalness={0.35} roughness={0.12} emissive="#6B7E96" emissiveIntensity={0.22} transparent opacity={0.30} depthWrite={false} />
+        </instancedMesh>
+
+        <instancedMesh ref={podBandRef} args={[undefined, undefined, cabinCount * 2]} frustumCulled={false} raycast={() => null} renderOrder={4}>
+          <torusGeometry args={[1, 0.032, 6, 32]} />
+          <meshStandardMaterial ref={podBandMatRef} color="#EAD7AC" metalness={0.8} roughness={0.25} emissive="#5E4E2A" emissiveIntensity={0.4} transparent opacity={0.92} />
         </instancedMesh>
       </group>
     </group>
