@@ -13,6 +13,7 @@ import { useStore } from '../store/useStore';
 import { treeMotion } from '../utils/treeMotion';
 import { PARTICLE_CONFIG } from '../config/particles';
 import { createRng } from './boughGeometry';
+import { getYoungLook } from './youngLooks';
 
 /* -------------------------------------------------------------------------- */
 /* 1. 现代极简 · 极细攀升星环 + 有序螺旋攀升光粒流（共 2 draw calls）            */
@@ -59,6 +60,9 @@ void main() {
 
 const STAR_DUST_FRAG = /* glsl */ `
 uniform float uOpacity;
+uniform vec3 uBeadCore;
+uniform vec3 uBeadTailA;
+uniform vec3 uBeadTailB;
 varying float vAlpha;
 varying float vTone;
 void main() {
@@ -71,8 +75,8 @@ void main() {
   float tailW = max(0.0, p.y);
   float tail = step(0.0, p.y) * exp(-tailW * 2.6) * exp(-p.x * p.x / (0.014 + tailW * 0.04)) * 0.95;
 
-  vec3 coreCol = vec3(1.0, 0.93, 0.76);
-  vec3 tailCol = mix(vec3(1.0, 0.72, 0.28), vec3(1.0, 0.82, 0.48), vTone);
+  vec3 coreCol = uBeadCore;
+  vec3 tailCol = mix(uBeadTailA, uBeadTailB, vTone);
   vec3 col = coreCol * core * 1.7 + tailCol * (halo + tail);
   float a = (core + halo + tail) * vAlpha * uOpacity;
   if (a < 0.006) discard;
@@ -119,6 +123,9 @@ const StarlightAscend: React.FC = () => {
       uHeight: { value: PARTICLE_CONFIG.treeHeight },
       uLaneIndex: { value: i },
       uLaneCount: { value: LANES },
+      uBeadCore: { value: new THREE.Color(getYoungLook()?.beadCore || '#FFEDC2') },
+      uBeadTailA: { value: new THREE.Color(getYoungLook()?.beadTail || '#FFB846') },
+      uBeadTailB: { value: new THREE.Color(getYoungLook()?.beadTail || '#FFD17A') },
     }));
   }, []);
 
@@ -303,6 +310,7 @@ void main() {
 
 const BOKEH_FRAG = /* glsl */ `
 uniform float uOpacity;
+uniform vec3 uBokehTint;
 varying float vAlpha;
 void main() {
   vec2 uv = gl_PointCoord - vec2(0.5);
@@ -312,7 +320,7 @@ void main() {
   float disc = smoothstep(1.0, 0.82, r);
   float ring = 1.0 + 0.22 * exp(-pow((r - 0.78) * 7.0, 2.0));
   float a = disc * ring * vAlpha * uOpacity;
-  gl_FragColor = vec4(vec3(0.90, 0.95, 1.0), a);
+  gl_FragColor = vec4(uBokehTint, a);
 }
 `;
 
@@ -345,7 +353,10 @@ const BokehSnow: React.FC = () => {
 
   useEffect(() => () => geo.dispose(), [geo]);
 
-  const uniforms = useMemo(() => ({ uTime: { value: 0 }, uPixelRatio: { value: 1 }, uOpacity: { value: 0 } }), []);
+  const uniforms = useMemo(() => {
+    const bt = (getYoungLook()?.bokehTint || '0.90, 0.95, 1.0').split(',').map(Number);
+    return { uTime: { value: 0 }, uPixelRatio: { value: 1 }, uOpacity: { value: 0 }, uBokehTint: { value: new THREE.Vector3(bt[0], bt[1], bt[2]) } };
+  }, []);
 
   useFrame((state, delta) => {
     if (!matRef.current) return;

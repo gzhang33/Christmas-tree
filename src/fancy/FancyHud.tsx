@@ -159,7 +159,7 @@ const BottomHint = memo<{ isExploded: boolean; treeMorphState: string; hintTree:
         }}
       >
         <p
-          className="rounded-full px-3.5 py-1.5 text-center text-[11px] tracking-wider backdrop-blur-md sm:text-xs"
+          data-ui-part="hint" className="rounded-full px-3.5 py-1.5 text-center text-[11px] tracking-wider backdrop-blur-md sm:text-xs"
           style={{
             color: textColor,
             background: isExploded ? 'rgba(8, 20, 46, 0.88)' : 'rgba(4, 10, 26, 0.58)',
@@ -321,7 +321,7 @@ export const FancyHud: React.FC<FancyHudProps> = ({ uiState }) => {
             data-testid="theme-switcher"
           >
             <div
-              className="relative rounded-2xl px-4 py-2.5"
+              data-ui-part="badge" className="relative rounded-2xl px-4 py-2.5"
               style={{
                 background: 'linear-gradient(160deg, rgba(22,44,86,0.92), rgba(9,22,50,0.94))',
                 border: '1.5px solid rgba(233,196,106,0.65)',
@@ -330,10 +330,10 @@ export const FancyHud: React.FC<FancyHudProps> = ({ uiState }) => {
             >
               <div className="flex items-center gap-2 text-[10px] font-semibold tracking-[0.26em]" style={{ color: ui.accent }}>
                 <span className="h-1.5 w-1.5 rounded-full bg-[#E9C46A]" />
-                LONDON NOEL
+                {copy.cardKicker}
               </div>
               <div className="mt-0.5 text-sm font-semibold tracking-wider" style={{ color: ui.text, fontFamily: fonts.heading }}>
-                {userName ? `${userName} 的英伦雪夜` : '英伦雪夜 · 圣诞心愿树'}
+                {userName ? `${userName} · ${theme.name}` : `${theme.name} · ${copy.badge}`}
               </div>
             </div>
           </motion.div>
@@ -353,7 +353,7 @@ export const FancyHud: React.FC<FancyHudProps> = ({ uiState }) => {
             <button
               type="button"
               onClick={handleMusicToggle}
-              className={iconBtnClass}
+              data-ui-part="icon-btn" className={iconBtnClass}
               style={iconBtnStyle}
               aria-label={!uiState.isMuted && selectedAudioId !== 'none' ? '静音背景音乐' : '播放背景音乐'}
               title={!uiState.isMuted && selectedAudioId !== 'none' ? '静音' : '播放音乐'}
@@ -372,7 +372,7 @@ export const FancyHud: React.FC<FancyHudProps> = ({ uiState }) => {
             <button
               type="button"
               onClick={() => { setDrawerOpen(true); playChime('soft'); }}
-              className={iconBtnClass}
+              data-ui-part="icon-btn" className={iconBtnClass}
               style={iconBtnStyle}
               aria-label="打开圣诞工坊"
               title={copy.drawerTitle}
@@ -400,11 +400,11 @@ export const FancyHud: React.FC<FancyHudProps> = ({ uiState }) => {
             className="fixed inset-x-0 bottom-0 z-[60] flex justify-center px-3"
             style={{ paddingBottom: 'max(18px, calc(env(safe-area-inset-bottom, 0px) + 14px))' }}
           >
-            <div className="flex items-center gap-2 rounded-2xl px-2.5 py-2 sm:gap-3 sm:px-3.5" style={pillSurface}>
+            <div data-ui-part="dock" className="flex items-center gap-2 rounded-2xl px-2.5 py-2 sm:gap-3 sm:px-3.5" style={pillSurface}>
               <button
                 type="button"
                 onClick={handleExplodeToggle}
-                className="flex items-center gap-2 rounded-xl px-4 py-2.5 text-xs font-semibold tracking-wider transition-transform hover:scale-[1.03] active:scale-[0.98] sm:px-5 sm:text-sm"
+                data-ui-part="primary-btn" className="flex items-center gap-2 rounded-xl px-4 py-2.5 text-xs font-semibold tracking-wider transition-transform hover:scale-[1.03] active:scale-[0.98] sm:px-5 sm:text-sm"
                 style={primaryBtnStyle}
                 data-testid="hud-explode"
               >
@@ -415,7 +415,7 @@ export const FancyHud: React.FC<FancyHudProps> = ({ uiState }) => {
               <button
                 type="button"
                 onClick={() => { playChime('soft'); setMemoirOpen(true); }}
-                className="flex items-center gap-1.5 rounded-xl border border-[#E9C46A]/45 bg-[#10234C]/80 px-3 py-2.5 text-xs font-semibold tracking-wider text-[#F6DA8E] transition hover:bg-[#193668] sm:px-4 sm:text-sm"
+                data-ui-part="secondary-btn" className="flex items-center gap-1.5 rounded-xl border border-[#E9C46A]/45 bg-[#10234C]/80 px-3 py-2.5 text-xs font-semibold tracking-wider text-[#F6DA8E] transition hover:bg-[#193668] sm:px-4 sm:text-sm"
                 data-testid="hud-memoir"
                 title="打开圣诞回忆年鉴"
               >
@@ -483,7 +483,7 @@ export const FancyHud: React.FC<FancyHudProps> = ({ uiState }) => {
                 ? 'fancy-scroll fixed inset-x-3 bottom-3 z-[65] max-h-[62dvh] overflow-y-auto rounded-3xl p-5'
                 : 'fancy-scroll fixed right-5 top-5 z-[65] max-h-[calc(100dvh-32px)] w-[336px] overflow-y-auto rounded-3xl p-5'
             }
-            style={{ ...drawerSurface, fontFamily: fonts.body }}
+            data-ui-part="drawer" style={{ ...drawerSurface, fontFamily: fonts.body }}
             data-testid="fancy-drawer"
           >
             <div className="mb-4 flex items-center justify-between">

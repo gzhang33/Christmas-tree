@@ -15,6 +15,7 @@ import { useFrame } from '@react-three/fiber';
 import { useStore } from '../store/useStore';
 import { treeMotion } from '../utils/treeMotion';
 import { fancyRuntime } from './runtime';
+import { getYoungLook } from './youngLooks';
 
 /* -------------------------------------------------------------------------- */
 /* 超高清双层天际线绘制（逻辑坐标 2048×320，物理像素 4096×640）                   */
@@ -814,7 +815,7 @@ const LondonSkylineAndLights: React.FC<{
     <group ref={groupRef} visible={false} raycast={() => null}>
       <mesh position={[0, 2.6, -58]} renderOrder={-10} raycast={() => null}>
         <planeGeometry args={[178, 27.8]} />
-        <meshBasicMaterial ref={baseMatRef} map={baseTex} transparent opacity={0.95} depthWrite={false} fog={false} />
+        <meshBasicMaterial ref={baseMatRef} map={baseTex} color={getYoungLook()?.backdropTint || '#FFFFFF'} transparent opacity={0.95} depthWrite={false} fog={false} />
       </mesh>
       <mesh position={[0, 2.6, -57.95]} renderOrder={-9} raycast={() => null}>
         <planeGeometry args={[178, 27.8]} />
@@ -1029,11 +1030,11 @@ const LondonEyeWheel: React.FC = () => {
         <group ref={wheelRotRef} raycast={() => null}>
           <mesh raycast={() => null}>
             <torusGeometry args={[R, 0.06, 8, 160]} />
-            <meshBasicMaterial ref={ringMat1} color="#FFD166" transparent opacity={0.65} depthWrite={false} toneMapped={false} />
+            <meshBasicMaterial ref={ringMat1} color={getYoungLook()?.eyeRingColor || '#FFD166'} transparent opacity={0.65} depthWrite={false} toneMapped={false} />
           </mesh>
           <mesh raycast={() => null}>
             <torusGeometry args={[R * 0.84, 0.04, 8, 144]} />
-            <meshBasicMaterial ref={ringMat2} color="#E9C46A" transparent opacity={0.4} depthWrite={false} toneMapped={false} />
+            <meshBasicMaterial ref={ringMat2} color={getYoungLook()?.eyeRing2Color || '#E9C46A'} transparent opacity={0.4} depthWrite={false} toneMapped={false} />
           </mesh>
           <lineSegments geometry={spokesGeo} raycast={() => null}>
             <lineBasicMaterial ref={spokeMat} color="#E9C46A" transparent opacity={0.2} depthWrite={false} />

@@ -4,6 +4,7 @@ import { useFrame, useThree } from '@react-three/fiber';
 import { FANCY_THEMES } from './themes';
 import { fancyRuntime } from './runtime';
 import { LondonBackdropAll } from './LondonBackdrop';
+import { getYoungLook } from './youngLooks';
 
 const SKY_VERT = /* glsl */ `
 varying vec3 vDir;
@@ -19,6 +20,9 @@ uniform float uTime;
 uniform vec3 uWeights;
 uniform vec3 uSkyTop;
 uniform vec3 uSkyHorizon;
+uniform vec3 uMoonGlowCol;
+uniform vec3 uMoonDiscCol;
+uniform vec3 uHorizonGlowCol;
 varying vec3 vDir;
 
 float hash11(float p) { p = fract(p * 0.1031); p *= p + 33.33; p *= p + p; return fract(p); }
@@ -100,7 +104,7 @@ void main() {
 
   if (uWeights.z > 0.005) {
     // 城市暖琥珀色地平辉光 + 高空冷蓝渐变
-    col += vec3(1.0, 0.62, 0.24) * exp(-abs(el - 0.015) * 19.0) * 0.085;
+    col += uHorizonGlowCol * exp(-abs(el - 0.015) * 19.0) * 0.085;
     col += vec3(0.18, 0.34, 0.62) * exp(-abs(el - 0.14) * 7.0) * 0.06;
 
     // 冬夜薄云带（柔化夜空层次）
@@ -111,11 +115,11 @@ void main() {
     // 月亮与银蓝月晕（左上方伦敦眼之上晴空，按 az/el 可见范围精确定位）
     vec2 mpos = vec2(az + 0.42, el - 0.175);
     float md = length(mpos);
-    col += vec3(0.38, 0.56, 0.95) * exp(-md * 9.0) * 0.20;
-    col += vec3(0.62, 0.76, 1.0) * exp(-md * 38.0) * 0.24;
+    col += uMoonGlowCol * exp(-md * 9.0) * 0.20;
+    col += uMoonGlowCol * 1.3 * exp(-md * 38.0) * 0.24;
     float disc = 1.0 - smoothstep(0.0145, 0.0168, md);
     float crater = 0.95 + 0.05 * sin(mpos.x * 360.0) * cos(mpos.y * 310.0);
-    col = mix(col, vec3(0.95, 0.97, 1.0) * crater, disc * 0.95);
+    col = mix(col, uMoonDiscCol * crater, disc * 0.95);
 
     // 自城市地标向夜空放射的斜向体积探照光束（真实伦敦跨年/冬夜探照灯角度）
     float b1 = exp(-pow(abs(el - (az + 0.52) * (0.95 + 0.28 * sin(uTime * 0.09))) / 0.045, 2.0));
@@ -134,15 +138,22 @@ const LondonSkyDome: React.FC = () => {
   const meshRef = useRef<THREE.Mesh>(null);
   const { camera } = useThree();
 
-  const uniforms = useMemo(
-    () => ({
+  const uniforms = useMemo(() => {
+    const lk = getYoungLook();
+    const w = lk ? lk.skyWeights : [0, 0, 1];
+    const mg = lk ? lk.moonGlowCol : [0.38, 0.56, 0.95];
+    const md = lk ? lk.moonDiscCol : [0.95, 0.97, 1.0];
+    const hg = lk ? lk.horizonGlowCol : [1.0, 0.62, 0.24];
+    return {
       uTime: { value: 0 },
-      uWeights: { value: new THREE.Vector3(0, 0, 1) },
+      uWeights: { value: new THREE.Vector3(w[0], w[1], w[2]) },
       uSkyTop: { value: new THREE.Color(FANCY_THEMES.london.scene.skyTop) },
       uSkyHorizon: { value: new THREE.Color(FANCY_THEMES.london.scene.skyHorizon) },
-    }),
-    []
-  );
+      uMoonGlowCol: { value: new THREE.Vector3(mg[0], mg[1], mg[2]) },
+      uMoonDiscCol: { value: new THREE.Vector3(md[0], md[1], md[2]) },
+      uHorizonGlowCol: { value: new THREE.Vector3(hg[0], hg[1], hg[2]) },
+    };
+  }, []);
 
   useFrame((state) => {
     if (matRef.current) matRef.current.uniforms.uTime.value = state.clock.elapsedTime;
