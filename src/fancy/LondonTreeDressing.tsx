@@ -1,9 +1,10 @@
 /**
- * London Noel · 圣诞树高级装束与地面光影
- * 1. 流光烫金缎带（随树旋转，贴合枝簇包络，缎面金属光泽 + 织金滚边 + 流动高光）
- * 2. 镜面霜雪冰湖地面（树影暖光倒影 + 接触暗角 AO + 钻石星霜闪烁，边缘完全渐隐）
- * 3. 前景大光圈散景雪（靠近镜头的大颗柔焦雪花，营造电影镜头浅景深）
- * 全部为轻量 ShaderMaterial，各 1 次 draw call。
+ * London Noel · 圣诞树高级装束与地面光影（V4.4 现代极简星环与攀升星尘版）
+ * 1. 极细星环光线（TorusGeometry 发丝级细环，2 道盘旋攀升，非带状面片、无丝绸感）
+ * 2. 有序螺旋攀升星尘流（3 条清晰流线等距排列的彗星亮核光粒，沿树冠外侧轨道持续向上爬升）
+ * 3. 镜面霜雪冰湖地面（树影暖光倒影 + 接触暗角 AO + 钻石星霜闪烁，边缘完全渐隐）
+ * 4. 前景大光圈散景雪（靠近镜头的柔焦雪花，营造电影镜头浅景深）
+ * 全部为轻量 ShaderMaterial / 实例网格，星环 1 + 光珠流 4 + 地面 1 + 散景 1，全部轻量无面片带宽。
  */
 import React, { useEffect, useMemo, useRef } from 'react';
 import * as THREE from 'three';
@@ -11,154 +12,242 @@ import { useFrame } from '@react-three/fiber';
 import { useStore } from '../store/useStore';
 import { treeMotion } from '../utils/treeMotion';
 import { PARTICLE_CONFIG } from '../config/particles';
-import { getBoughPoint, createRng } from './boughGeometry';
+import { createRng } from './boughGeometry';
 
 /* -------------------------------------------------------------------------- */
-/* 1. 流光烫金缎带                                                            */
+/* 1. 现代极简 · 极细攀升星环 + 有序螺旋攀升光粒流（共 2 draw calls）            */
 /* -------------------------------------------------------------------------- */
 
-const RIBBON_VERT = /* glsl */ `
-varying vec2 vUv;
+const THIN_RING_VERT = /* glsl */ `
+varying vec3 vLocal;
 void main() {
-  vUv = uv;
-  gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+  vLocal = position;
+  gl_Position = projectionMatrix * modelViewMatrix * instanceMatrix * vec4(position, 1.0);
 }
 `;
 
-const RIBBON_FRAG = /* glsl */ `
+const THIN_RING_FRAG = /* glsl */ `
 uniform float uTime;
 uniform float uOpacity;
-varying vec2 vUv;
-
+uniform vec3 uTint;
+varying vec3 vLocal;
 void main() {
-  // 缎带宽度方向纹理：中央柔亮、两侧织金滚边
-  float across = vUv.y;
-  float centerSheen = 0.62 + 0.38 * sin(across * 3.14159);
-  float borderLine = smoothstep(0.36, 0.43, abs(across - 0.5)) * (1.0 - smoothstep(0.45, 0.48, abs(across - 0.5)));
-
-  // 沿缎带流动的金属光泽带
-  float flow = 0.5 + 0.5 * sin(vUv.x * 42.0 - uTime * 1.55 + across * 2.4);
-  float sheen = pow(flow, 5.0);
-  float fineWeave = 0.94 + 0.06 * sin(vUv.x * 1800.0);
-
-  vec3 deepGold = vec3(0.24, 0.12, 0.02);
-  vec3 midGold = vec3(0.78, 0.46, 0.10);
-  vec3 brightGold = vec3(0.98, 0.74, 0.26);
-
-  vec3 col = mix(deepGold, midGold, centerSheen) * fineWeave;
-  col = mix(col, brightGold, sheen * 0.62);
-  col += vec3(0.98, 0.84, 0.52) * borderLine * 0.22;
-
-  // 细碎金箔星点闪烁（仅极少点微闪，不触发大面积泛白）
-  float glintPhase = sin(vUv.x * 520.0 - uTime * 3.2 + across * 12.0);
-  float glint = pow(max(0.0, glintPhase), 90.0);
-  col += vec3(1.0, 0.90, 0.62) * glint * 0.45;
-
-  gl_FragColor = vec4(col, uOpacity * 0.98);
+  float ang = atan(vLocal.y, vLocal.x);
+  // 细环上两段柔和流光（不画成宽丝带，只在发丝细线上移动亮度）
+  float flow = pow(0.5 + 0.5 * sin(ang * 2.0 - uTime * 4.0), 3.0);
+  float a = (0.42 + 0.58 * flow) * uOpacity;
+  gl_FragColor = vec4(uTint * (0.9 + flow * 0.8), a);
 }
 `;
 
-const GoldenRibbon: React.FC = () => {
+const STAR_DUST_VERT = /* glsl */ `
+uniform float uTime;
+uniform float uProjFactor;
+uniform float uBottomY;
+uniform float uHeight;
+uniform float uLaneIndex;
+uniform float uLaneCount;
+attribute float aOffset; // 串内相对偏移（第 i 颗光珠在光珠串中的位置）
+attribute float aRnd;
+varying float vAlpha;
+varying float vTone;
+void main() {
+  // 光珠列车模型：每串 14 颗光珠紧密集结，整串沿螺旋轨道从底到顶完整爬升
+  // 不取模回卷：超出 [0,1] 的光珠直接隐藏，光珠串首尾依次驶入与穿出，绝无瞬移闪烁
+  float headU = fract(uTime * 0.095 + uLaneIndex / uLaneCount + 0.13);
+  float uRaw = headU - aOffset;
+  float visFlag = step(0.0, uRaw) * step(uRaw, 1.0);
+  float u = clamp(uRaw, 0.0, 1.0);
+  float y = uBottomY - 0.8 + u * (uHeight + 2.0);
+
+  // 树冠外侧干净螺旋轨道（半径约 envR + 1.15），脱离枝丛灯点，光珠轮廓清晰
+  float envR = pow(max(0.0, 1.0 - min(u, 0.97)), 1.05) * 6.85 + 0.55;
+  float r = envR + 1.15;
+  float angle = u * 13.1947 + uLaneIndex * (6.2831853 / uLaneCount); // 随高度绕树 2.1 圈螺旋
+  vec3 p = vec3(cos(angle) * r, y, sin(angle) * r);
+
+  vec4 mv = modelViewMatrix * vec4(p, 1.0);
+  gl_Position = projectionMatrix * mv;
+
+  // 精灵画布对应世界尺寸约 0.78（其中实心光核直径约 0.28 世界单位 ≈ 8~10 CSS px，精致圆润不粗糊）
+  gl_PointSize = 0.70 * uProjFactor / max(1.0, -mv.z);
+
+  float edge = smoothstep(0.0, 0.045, uRaw) * (1.0 - smoothstep(0.92, 1.0, uRaw));
+  float headBright = 1.0 - clamp(aOffset / 0.22, 0.0, 1.0) * 0.28; // 串头最亮，串尾略柔形成光流层次
+  vAlpha = edge * visFlag * headBright;
+  vTone = aRnd;
+}
+`;
+
+const STAR_DUST_FRAG = /* glsl */ `
+uniform float uOpacity;
+varying float vAlpha;
+varying float vTone;
+void main() {
+  // 亮核位于精灵上方 (0.5, 0.28)，下方拉出细长光束尾迹，视觉方向明确指向「向上攀升」
+  vec2 p = (gl_PointCoord - vec2(0.5, 0.28)) * 2.0;
+  float dCore = length(vec2(p.x * 1.08, p.y));
+  float core = exp(-dCore * dCore * 42.0);
+  float halo = 0.30 * exp(-dCore * dCore * 6.5);
+  // 下方细光束尾迹（p.y > 0 向下延伸）：随距离快速变细变淡
+  float tailW = max(0.0, p.y);
+  float tail = step(0.0, p.y) * exp(-tailW * 2.6) * exp(-p.x * p.x / (0.014 + tailW * 0.04)) * 0.95;
+
+  vec3 coreCol = vec3(1.0, 0.93, 0.76);
+  vec3 tailCol = mix(vec3(1.0, 0.72, 0.28), vec3(1.0, 0.82, 0.48), vTone);
+  vec3 col = coreCol * core * 1.7 + tailCol * (halo + tail);
+  float a = (core + halo + tail) * vAlpha * uOpacity;
+  if (a < 0.006) discard;
+  gl_FragColor = vec4(col, a);
+}
+`;
+
+const RING_COUNT = 2;
+const LANES = 4;
+const PER_LANE = 14;
+
+const StarlightAscend: React.FC = () => {
   const groupRef = useRef<THREE.Group>(null);
-  const matRef = useRef<THREE.ShaderMaterial>(null);
+  const ringImRef = useRef<THREE.InstancedMesh>(null);
+  const ringMatRef = useRef<THREE.ShaderMaterial>(null);
+  const dustMatRefs = useRef<Array<THREE.ShaderMaterial | null>>([]);
+  const dummy = useMemo(() => new THREE.Object3D(), []);
+  const ringStatesRef = useRef<Array<{ k: number; u: number; x: number; y: number; z: number; r: number }>>([]);
 
-  const geometry = useMemo(() => {
-    const segs = 760;
-    const turns = 4.15;
-    const positions = new Float32Array((segs + 1) * 2 * 3);
-    const uvs = new Float32Array((segs + 1) * 2 * 2);
-    const indices: number[] = [];
-
-    const pCenter = (t: number) => {
-      const angle = t * turns * Math.PI * 2 + 0.6;
-      // 顺滑外绕包络（不随单个枝瓣起伏，缎带成为连续丝滑的螺旋垂坠）
-      const smoothR = Math.pow(1 - t, 1.05) * 6.85 + 0.55;
-      const yTier = PARTICLE_CONFIG.treeBottomY + t * PARTICLE_CONFIG.treeHeight;
-      return new THREE.Vector3(Math.cos(angle) * smoothR, yTier - 0.04, Math.sin(angle) * smoothR);
-    };
-
-    const tmpT = new THREE.Vector3();
-    const tmpN = new THREE.Vector3();
-    const tmpB = new THREE.Vector3();
-
-    for (let i = 0; i <= segs; i++) {
-      const tNorm = i / segs;
-      const t = 0.028 + tNorm * 0.925;
-      const c = pCenter(t);
-      const cPrev = pCenter(Math.max(0.002, t - 0.003));
-      const cNext = pCenter(Math.min(0.996, t + 0.003));
-      tmpT.subVectors(cNext, cPrev).normalize();
-      // 法向朝向树冠外上方，binormal 决定缎带宽度的展开方向（倾斜 30° 像真实缠绕缎带）
-      const radialAngle = t * turns * Math.PI * 2 + 0.6;
-      tmpN.set(Math.cos(radialAngle), 0.48, Math.sin(radialAngle)).normalize();
-      tmpB.crossVectors(tmpT, tmpN).normalize();
-      // 叠加绕切线的轻微翻滚扭转，产生丝带的翻折立体感
-      const twist = Math.sin(tNorm * Math.PI * 6.0) * 0.22;
-      const n2 = tmpN.clone().multiplyScalar(Math.cos(twist)).addScaledVector(tmpB, Math.sin(twist)).normalize();
-      const b2 = new THREE.Vector3().crossVectors(tmpT, n2).normalize();
-
-      // 缎带宽幅以竖向为主（垂坠式丝带），而不是水平铺开的圆盘
-      const vUp = new THREE.Vector3(0, 1, 0).addScaledVector(tmpT, -tmpT.y).normalize();
-      const rOut = new THREE.Vector3(Math.cos(radialAngle), 0.18, Math.sin(radialAngle)).normalize();
-      const widthDir = vUp.clone().multiplyScalar(0.86).addScaledVector(rOut, 0.5).normalize();
-      const halfW = (0.155 - 0.062 * t) * (0.95 + 0.05 * Math.sin(tNorm * 16.0));
-      const left = c.clone().addScaledVector(widthDir, -halfW);
-      const right = c.clone().addScaledVector(widthDir, halfW);
-
-      const vi = i * 6;
-      positions[vi] = left.x; positions[vi + 1] = left.y; positions[vi + 2] = left.z;
-      positions[vi + 3] = right.x; positions[vi + 4] = right.y; positions[vi + 5] = right.z;
-
-      const ui = i * 4;
-      uvs[ui] = tNorm; uvs[ui + 1] = 0;
-      uvs[ui + 2] = tNorm; uvs[ui + 3] = 1;
-
-      if (i < segs) {
-        const a = i * 2;
-        indices.push(a, a + 1, a + 2, a + 1, a + 3, a + 2);
-      }
-    }
-
-    const geo = new THREE.BufferGeometry();
-    geo.setAttribute('position', new THREE.BufferAttribute(positions, 3));
-    geo.setAttribute('uv', new THREE.BufferAttribute(uvs, 2));
-    geo.setIndex(indices);
-    geo.computeBoundingSphere();
-    return geo;
+  // 发丝级细环：管径仅为半径的 0.0045 倍（R=6 时线粗仅约 0.027 单位），杜绝一切宽面片与丝绸感
+  const ringGeo = useMemo(() => {
+    const g = new THREE.TorusGeometry(1, 0.0045, 8, 256);
+    g.rotateX(Math.PI / 2);
+    return g;
   }, []);
 
-  useEffect(() => () => geometry.dispose(), [geometry]);
+  // 4 串平行光珠队列（每串 14 颗紧密光珠），各自 uniform 道次偏移
+  const dustGeos = useMemo(() => {
+    const rng = createRng(20261228);
+    return Array.from({ length: LANES }, () => {
+      const positions = new Float32Array(PER_LANE * 3);
+      const offsets = new Float32Array(PER_LANE);
+      const rnds = new Float32Array(PER_LANE);
+      for (let i = 0; i < PER_LANE; i++) {
+        // 串内光珠间距约 0.0155（对应轨道弧长约 1.0 单位，尾迹相连又颗粒分明）
+        offsets[i] = i * 0.0155;
+        rnds[i] = rng();
+      }
+      const g = new THREE.BufferGeometry();
+      g.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+      g.setAttribute('aOffset', new THREE.BufferAttribute(offsets, 1));
+      g.setAttribute('aRnd', new THREE.BufferAttribute(rnds, 1));
+      g.boundingSphere = new THREE.Sphere(new THREE.Vector3(0, 0, 0), 40);
+      return g;
+    });
+  }, []);
 
-  const uniforms = useMemo(() => ({ uTime: { value: 0 }, uOpacity: { value: 0 } }), []);
+  useEffect(() => () => { ringGeo.dispose(); dustGeos.forEach((g) => g.dispose()); }, [ringGeo, dustGeos]);
 
-  useFrame((state) => {
+  const ringUniforms = useMemo(() => ({
+    uTime: { value: 0 },
+    uOpacity: { value: 0 },
+    uTint: { value: new THREE.Color('#FFE6B8') },
+  }), []);
+
+  const dustUniformsArr = useMemo(() => {
+    return Array.from({ length: LANES }, (_, i) => ({
+      uTime: { value: 0 },
+      uProjFactor: { value: 1000 },
+      uOpacity: { value: 0 },
+      uBottomY: { value: PARTICLE_CONFIG.treeBottomY },
+      uHeight: { value: PARTICLE_CONFIG.treeHeight },
+      uLaneIndex: { value: i },
+      uLaneCount: { value: LANES },
+    }));
+  }, []);
+
+  useEffect(() => {
+    (window as unknown as Record<string, unknown>).__risingHalo = {
+      sample: () => ringStatesRef.current.map((r) => ({ ...r })),
+    };
+  }, []);
+
+  useFrame((state, delta) => {
+    const im = ringImRef.current;
+    const group = groupRef.current;
+    if (!im || !group || !ringMatRef.current) return;
     const st = useStore.getState();
-    const active = st.landingPhase === 'morphing' || st.landingPhase === 'tree';
+    const active = st.landingPhase === 'tree' || st.landingPhase === 'morphing';
     const targetOp = active ? Math.max(0, 1 - treeMotion.progress * 1.45) : 0;
-    if (groupRef.current) {
-      groupRef.current.visible = targetOp > 0.02 && (st.landingPhase === 'tree' || st.landingPhase === 'morphing');
-      groupRef.current.rotation.y = treeMotion.rotationY;
+    group.visible = targetOp > 0.015 && active;
+
+    const dt = Math.min(delta, 0.05);
+    const t = state.clock.elapsedTime;
+    ringMatRef.current.uniforms.uTime.value = t;
+    ringMatRef.current.uniforms.uOpacity.value += (targetOp - ringMatRef.current.uniforms.uOpacity.value) * (1 - Math.exp(-4 * dt));
+    const curOp = ringMatRef.current.uniforms.uOpacity.value as number;
+
+    // 精确透视点大小系数：viewportHeightPx / (2 * tan(fov/2))，除以 distance 得到像素
+    const sizeH = state.gl.domElement.height; // drawingBufferHeight 含像素比，直接用物理像素高度
+    const fovRad = THREE.MathUtils.degToRad((state.camera as THREE.PerspectiveCamera).fov || 45);
+    const projFactor = (sizeH * 0.5) / Math.tan(fovRad * 0.5);
+    for (let i = 0; i < LANES; i++) {
+      const m = dustMatRefs.current[i];
+      if (!m) continue;
+      m.uniforms.uTime.value = t;
+      m.uniforms.uProjFactor.value = projFactor;
+      m.uniforms.uOpacity.value = curOp;
     }
-    if (matRef.current) {
-      matRef.current.uniforms.uTime.value = state.clock.elapsedTime;
-      const cur = matRef.current.uniforms.uOpacity.value as number;
-      matRef.current.uniforms.uOpacity.value = cur + (targetOp - cur) * 0.12;
+
+    if (!group.visible) return;
+
+    const bottomY = PARTICLE_CONFIG.treeBottomY;
+    const topSpan = PARTICLE_CONFIG.treeHeight + 2.0;
+    const states: Array<{ k: number; u: number; x: number; y: number; z: number; r: number }> = [];
+
+    for (let k = 0; k < RING_COUNT; k++) {
+      // 2 道极细星环在高度上错开半周期（约 11.4 秒一圈持续攀升）
+      const u = (t * 0.088 + k * 0.5) % 1;
+      const y = bottomY - 0.8 + u * topSpan;
+      const envR = Math.pow(Math.max(0, 1 - Math.min(u, 0.97)), 1.05) * 6.85 + 0.55;
+      const R = envR + 1.05;
+      // 极细环中心仅作轻微公转偏移，倾角固定 11° 优雅稳定
+      const orbitAngle = u * Math.PI * 4 + k * Math.PI;
+      const cx = Math.cos(orbitAngle) * 0.25;
+      const cz = Math.sin(orbitAngle) * 0.25;
+      dummy.position.set(cx, y, cz);
+      dummy.rotation.set(0.19, orbitAngle * 0.15, 0.07, 'XYZ');
+      dummy.scale.set(R, R, R);
+      dummy.updateMatrix();
+      im.setMatrixAt(k, dummy.matrix);
+      states.push({ k, u, x: cx, y, z: cz, r: R });
     }
+    im.instanceMatrix.needsUpdate = true;
+    ringStatesRef.current = states;
   });
 
   return (
     <group ref={groupRef} visible={false} raycast={() => null}>
-      <mesh geometry={geometry} frustumCulled={false} raycast={() => null}>
+      <instancedMesh ref={ringImRef} args={[ringGeo, undefined, RING_COUNT]} frustumCulled={false} raycast={() => null} renderOrder={4}>
         <shaderMaterial
-          ref={matRef}
-          vertexShader={RIBBON_VERT}
-          fragmentShader={RIBBON_FRAG}
-          uniforms={uniforms}
+          ref={ringMatRef}
+          vertexShader={THIN_RING_VERT}
+          fragmentShader={THIN_RING_FRAG}
+          uniforms={ringUniforms}
           transparent
           depthWrite={false}
-          side={THREE.DoubleSide}
+          blending={THREE.AdditiveBlending}
         />
-      </mesh>
+      </instancedMesh>
+      {dustGeos.map((g, i) => (
+        <points key={i} geometry={g} frustumCulled={false} raycast={() => null} renderOrder={5}>
+          <shaderMaterial
+            ref={(el) => { dustMatRefs.current[i] = el; }}
+            vertexShader={STAR_DUST_VERT}
+            fragmentShader={STAR_DUST_FRAG}
+            uniforms={dustUniformsArr[i]}
+            transparent
+            depthWrite={false}
+            blending={THREE.AdditiveBlending}
+          />
+        </points>
+      ))}
     </group>
   );
 };
@@ -365,244 +454,10 @@ const BokehSnow: React.FC = () => {
   );
 };
 
-/* -------------------------------------------------------------------------- */
-/* 3. 环绕圣诞树真实向上攀升的光环与螺旋星尘（2 draw calls，GPU/矩阵轻量驱动）  */
-/* -------------------------------------------------------------------------- */
-
-const HALO_VERT = /* glsl */ `
-attribute float aFade;
-varying vec3 vLocal;
-varying float vFade;
-void main() {
-  vLocal = position;
-  vFade = aFade;
-  vec4 wp = modelMatrix * instanceMatrix * vec4(position, 1.0);
-  gl_Position = projectionMatrix * viewMatrix * wp;
-}
-`;
-
-const HALO_FRAG = /* glsl */ `
-uniform float uTime;
-uniform float uOpacity;
-varying vec3 vLocal;
-varying float vFade;
-void main() {
-  float r = length(vLocal.xz);
-  float d = (r - 1.0) / 0.14;
-  // 窄亮芯 + 宽柔光晕，边缘自然羽化
-  float core = exp(-d * d * 14.0);
-  float glow = 0.52 * exp(-d * d * 1.6);
-  float ang = atan(vLocal.z, vLocal.x);
-  // 沿环追逐的两道彗星流光
-  float flow = pow(0.5 + 0.5 * sin(ang * 2.0 - uTime * 5.2), 5.0);
-  float flow2 = pow(0.5 + 0.5 * sin(ang * 3.0 + uTime * 3.1 + 1.7), 8.0) * 0.5;
-  float pulse = 0.78 + 0.22 * sin(uTime * 2.4 + ang);
-  float energy = (core * (0.85 + 0.9 * flow + flow2) + glow * (0.6 + 0.7 * flow)) * pulse;
-  vec3 deepGold = vec3(1.0, 0.56, 0.12);
-  vec3 brightGold = vec3(1.0, 0.80, 0.42);
-  vec3 col = mix(deepGold, brightGold, clamp(core * (0.45 + flow * 0.8), 0.0, 1.0)) * (0.86 + flow * 0.68);
-  float a = clamp(energy, 0.0, 1.6) * vFade * uOpacity;
-  if (a < 0.004) discard;
-  gl_FragColor = vec4(col * a, a);
-}
-`;
-
-const SPIRAL_DUST_VERT = /* glsl */ `
-uniform float uTime;
-uniform float uPixelRatio;
-uniform float uBottomY;
-uniform float uHeight;
-attribute float aSeed;
-attribute float aAngle;
-attribute float aRnd;
-varying float vAlpha;
-varying float vWarm;
-void main() {
-  // 与主光环同一攀升节奏（0.075/s），自树底沿螺旋轨迹持续向上盘升
-  float u = fract(aSeed + uTime * (0.075 + aRnd * 0.018));
-  float y = uBottomY - 1.0 + u * (uHeight + 2.2);
-  float envR = pow(max(0.0, 1.0 - min(u, 0.96)), 1.05) * 6.85 + 0.55;
-  float ringOffset = 1.45 * (0.72 + 0.42 * aRnd);
-  float r = envR + ringOffset * (aRnd < 0.42 ? 0.22 : 1.0);
-  float orbitAngle = u * 12.56637 + aAngle;
-  float wobble = sin(uTime * 1.4 + aSeed * 40.0) * 0.16;
-  vec3 p = vec3(cos(orbitAngle) * (r + wobble), y, sin(orbitAngle) * (r + wobble));
-  vec4 mv = modelViewMatrix * vec4(p, 1.0);
-  gl_Position = projectionMatrix * mv;
-  float size = (12.0 + aRnd * 24.0) * uPixelRatio;
-  gl_PointSize = size / max(2.0, -mv.z) * 14.0;
-  float edge = smoothstep(0.0, 0.07, u) * (1.0 - smoothstep(0.83, 1.0, u));
-  float tw = 0.65 + 0.35 * sin(uTime * 5.0 + aSeed * 90.0);
-  vAlpha = edge * tw;
-  vWarm = fract(aSeed * 17.3);
-}
-`;
-
-const SPIRAL_DUST_FRAG = /* glsl */ `
-uniform float uOpacity;
-varying float vAlpha;
-varying float vWarm;
-void main() {
-  vec2 uv = gl_PointCoord - vec2(0.5);
-  float r = length(uv) * 2.0;
-  if (r > 1.0) discard;
-  float core = exp(-r * r * 9.0);
-  float halo = 0.35 * exp(-r * r * 2.5);
-  vec3 col = mix(vec3(1.0, 0.66, 0.22), vec3(1.0, 0.94, 0.74), vWarm);
-  float a = (core + halo) * vAlpha * uOpacity * 0.85;
-  gl_FragColor = vec4(col * a, a);
-}
-`;
-
-const RING_COUNT = 4;
-
-const RisingHalos: React.FC = () => {
-  const groupRef = useRef<THREE.Group>(null);
-  const ringImRef = useRef<THREE.InstancedMesh>(null);
-  const ringMatRef = useRef<THREE.ShaderMaterial>(null);
-  const dustMatRef = useRef<THREE.ShaderMaterial>(null);
-  const dummy = useMemo(() => new THREE.Object3D(), []);
-  const ringStatesRef = useRef<Array<{ k: number; u: number; x: number; y: number; z: number; r: number }>>([]);
-
-  const ringGeo = useMemo(() => {
-    const g = new THREE.RingGeometry(0.86, 1.14, 192, 1);
-    g.rotateX(-Math.PI / 2);
-    const fade = new THREE.InstancedBufferAttribute(new Float32Array(RING_COUNT).fill(0), 1);
-    fade.setUsage(THREE.DynamicDrawUsage);
-    g.setAttribute('aFade', fade);
-    return g;
-  }, []);
-
-  const dustGeo = useMemo(() => {
-    const count = 1200;
-    const rng = createRng(20261227);
-    const positions = new Float32Array(count * 3);
-    const seeds = new Float32Array(count);
-    const angles = new Float32Array(count);
-    const rnds = new Float32Array(count);
-    for (let i = 0; i < count; i++) {
-      seeds[i] = rng();
-      angles[i] = rng() * Math.PI * 2;
-      rnds[i] = rng();
-    }
-    const g = new THREE.BufferGeometry();
-    g.setAttribute('position', new THREE.BufferAttribute(positions, 3));
-    g.setAttribute('aSeed', new THREE.BufferAttribute(seeds, 1));
-    g.setAttribute('aAngle', new THREE.BufferAttribute(angles, 1));
-    g.setAttribute('aRnd', new THREE.BufferAttribute(rnds, 1));
-    g.boundingSphere = new THREE.Sphere(new THREE.Vector3(0, 0, 0), 40);
-    return g;
-  }, []);
-
-  useEffect(() => () => { ringGeo.dispose(); dustGeo.dispose(); }, [ringGeo, dustGeo]);
-
-  const ringUniforms = useMemo(() => ({ uTime: { value: 0 }, uOpacity: { value: 0 } }), []);
-  const dustUniforms = useMemo(() => ({
-    uTime: { value: 0 },
-    uPixelRatio: { value: 1 },
-    uOpacity: { value: 0 },
-    uBottomY: { value: PARTICLE_CONFIG.treeBottomY },
-    uHeight: { value: PARTICLE_CONFIG.treeHeight },
-  }), []);
-
-  useEffect(() => {
-    (window as unknown as Record<string, unknown>).__risingHalo = {
-      sample: () => ringStatesRef.current.map((r) => ({ ...r })),
-    };
-  }, []);
-
-  useFrame((state, delta) => {
-    const im = ringImRef.current;
-    const group = groupRef.current;
-    if (!im || !group || !ringMatRef.current || !dustMatRef.current) return;
-    const st = useStore.getState();
-    const active = st.landingPhase === 'tree' || st.landingPhase === 'morphing';
-    const targetOp = active ? Math.max(0, 1 - treeMotion.progress * 1.45) : 0;
-    group.visible = targetOp > 0.015 && active;
-    group.rotation.y = treeMotion.rotationY;
-
-    const dt = Math.min(delta, 0.05);
-    ringMatRef.current.uniforms.uTime.value = state.clock.elapsedTime;
-    ringMatRef.current.uniforms.uOpacity.value += (targetOp - ringMatRef.current.uniforms.uOpacity.value) * (1 - Math.exp(-4 * dt));
-    dustMatRef.current.uniforms.uTime.value = state.clock.elapsedTime;
-    dustMatRef.current.uniforms.uPixelRatio.value = state.gl.getPixelRatio();
-    dustMatRef.current.uniforms.uOpacity.value = ringMatRef.current.uniforms.uOpacity.value;
-    if (!group.visible) return;
-
-    const t = state.clock.elapsedTime;
-    const bottomY = PARTICLE_CONFIG.treeBottomY;
-    const topSpan = PARTICLE_CONFIG.treeHeight + 2.2;
-    const fadeAttr = ringGeo.getAttribute('aFade') as THREE.InstancedBufferAttribute;
-    const fadeArr = fadeAttr.array as Float32Array;
-    const states: Array<{ k: number; u: number; x: number; y: number; z: number; r: number }> = [];
-
-    for (let k = 0; k < RING_COUNT; k++) {
-      // 相位均匀错开 1/4 周期，沿高度持续循环向上攀升（约 13.3 秒从树底攀到树尖）
-      const u = (t * 0.075 + k / RING_COUNT) % 1;
-      const y = bottomY - 1.0 + u * topSpan;
-      const envR = Math.pow(Math.max(0, 1 - Math.min(u, 0.96)), 1.05) * 6.85 + 0.55;
-      const R = envR + 1.45;
-      // 光环中心沿螺旋小轨道绕树盘升，环面倾角同步进动，形成立体螺旋攀升感
-      const orbitAngle = u * Math.PI * 4 + k * (Math.PI / 2);
-      const orbitR = 0.36 * (1 - u * 0.5);
-      const cx = Math.cos(orbitAngle) * orbitR;
-      const cz = Math.sin(orbitAngle) * orbitR;
-      dummy.position.set(cx, y, cz);
-      dummy.rotation.set(
-        Math.sin(orbitAngle * 0.5 + k * 0.8) * 0.11,
-        orbitAngle * 0.3,
-        Math.cos(orbitAngle * 0.5 + k * 0.8) * 0.11,
-        'XYZ'
-      );
-      dummy.scale.set(R, 1, R);
-      dummy.updateMatrix();
-      im.setMatrixAt(k, dummy.matrix);
-
-      const fade = Math.min(1, Math.max(0, u / 0.07)) * Math.min(1, Math.max(0, (1 - u) / 0.16));
-      fadeArr[k] = fade;
-      states.push({ k, u, x: cx, y, z: cz, r: R });
-    }
-    im.instanceMatrix.needsUpdate = true;
-    fadeAttr.needsUpdate = true;
-    ringStatesRef.current = states;
-  });
-
-  return (
-    <group ref={groupRef} visible={false} raycast={() => null}>
-      <instancedMesh ref={ringImRef} args={[ringGeo, undefined, RING_COUNT]} frustumCulled={false} raycast={() => null} renderOrder={4}>
-        <shaderMaterial
-          ref={ringMatRef}
-          vertexShader={HALO_VERT}
-          fragmentShader={HALO_FRAG}
-          uniforms={ringUniforms}
-          transparent
-          depthWrite={false}
-          side={THREE.DoubleSide}
-          blending={THREE.AdditiveBlending}
-        />
-      </instancedMesh>
-      <points geometry={dustGeo} frustumCulled={false} raycast={() => null} renderOrder={5}>
-        <shaderMaterial
-          ref={dustMatRef}
-          vertexShader={SPIRAL_DUST_VERT}
-          fragmentShader={SPIRAL_DUST_FRAG}
-          uniforms={dustUniforms}
-          transparent
-          depthWrite={false}
-          blending={THREE.AdditiveBlending}
-        />
-      </points>
-    </group>
-  );
-};
-
-// 旧静态贴树缎带不再挂载（避免与攀升光环叠圈显乱），保留代码供版本回溯
-void GoldenRibbon;
-
 export const LondonTreeDressing: React.FC = () => {
   return (
     <>
-      <RisingHalos />
+      <StarlightAscend />
       <MirrorGround />
       <BokehSnow />
     </>
